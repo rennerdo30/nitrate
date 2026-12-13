@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 0.1.0-beta.2
+
+- **Remember and resume playback position per file (#6):** Nitrate saves each file's playback position in `positions.json` on a background worker thread (atomically, persisting across app and Windows restarts), resumes automatically when reopened, and clears the saved position when playback finishes. Toggle it from the settings button or `Ctrl+,` (stored in `settings.json`), or bypass for one launch with `--no-resume`.
 - **On crates.io as 0.1.0-beta.1:** the app crate is `nitrate-player` (the program is still `nitrate`). All four crates carry metadata, their own README and licence, and exact sibling versions. CI checks that they package and build from their packaged files alone, and a manual `publish-crate` workflow uploads them. The exe icon moved to `crates/nitrate-app/nitrate.ico`.
 - **Website** at nitrate.renner.dev (`website/`, deployed by hand through the Website Pages workflow) and a README with screenshots, install and usage.
 - `--start SECS` starts playback at a position, `--pause` opens a file paused, and `--hover F` points a `--snapshot` at the timeline.

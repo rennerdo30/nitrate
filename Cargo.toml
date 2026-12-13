@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -14,9 +14,9 @@ homepage = "https://nitrate.renner.dev"
 # dependency, and the four crates are always published together
 # (docs/RELEASING.md). Bump these with the workspace version.
 [workspace.dependencies]
-nitrate-mpv = { path = "crates/nitrate-mpv", version = "=0.1.0-beta.1" }
-nitrate-ui = { path = "crates/nitrate-ui", version = "=0.1.0-beta.1" }
-nitrate-update = { path = "crates/nitrate-update", version = "=0.1.0-beta.1" }
+nitrate-mpv = { path = "crates/nitrate-mpv", version = "=0.1.0-beta.2" }
+nitrate-ui = { path = "crates/nitrate-ui", version = "=0.1.0-beta.2" }
+nitrate-update = { path = "crates/nitrate-update", version = "=0.1.0-beta.2" }
 
 # Fastest iteration (docs/BUILD.md):
 # - workspace crates: incremental, small debug info, fast to relink;
