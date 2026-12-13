@@ -47,9 +47,12 @@ Open a file from Explorer, drop it on the window, press **Ctrl+O**, or start `ni
 | F, double click | Fullscreen (Esc leaves) |
 | `.` and `,` | Step one frame |
 | Ctrl+O | Open a file |
+| Ctrl+`,` | Settings (toggle resume playback) |
 | Ctrl+Shift+U | Install an available update |
 
-**Command line:** `nitrate [--mute] [--pause] [--start SECS] [FILE]`; `nitrate --help` lists every option. `NITRATE_NO_UPDATE=1` turns update checks off, `NITRATE_UPDATE_CHANNEL=stable|beta` picks the channel.
+**Command line:** `nitrate [--mute] [--pause] [--start SECS] [--no-resume] [FILE]`; `nitrate --help` lists every option. `NITRATE_NO_UPDATE=1` turns update checks off, `NITRATE_UPDATE_CHANNEL=stable|beta` picks the channel.
+
+Nitrate remembers the playback position per file and resumes automatically when reopened (clearing the saved position when the video finishes). Toggle it from the settings button or `Ctrl+,` (saved in `settings.json`; positions are stored in `positions.json`).
 
 ## Goals
 

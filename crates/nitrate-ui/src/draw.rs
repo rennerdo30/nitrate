@@ -110,6 +110,11 @@ pub fn paint(view: &View, fonts: &Fonts) -> Vec<Layer> {
     {
         layers.push(l);
     }
+    if let Some(resume_playback) = view.settings_panel
+        && let Some(l) = settings_panel(view, fonts, resume_playback)
+    {
+        layers.push(l);
+    }
     if let Some(l) = centre(view, fonts) {
         layers.push(l);
     }
@@ -211,6 +216,11 @@ fn bottom_bar(v: &View, fonts: &Fonts) -> Option<Layer> {
         fill(&mut p, PathBuilder::from_circle(vol.x + vpx, vy, 6.0 * s), &solid(rgba(WHITE, 1.0)));
     }
 
+    // Settings.
+    let st = local(l.settings);
+    hover_disc(&mut p, st, v.hover == Some(HoverKind::Settings) || v.settings_panel.is_some(), s);
+    gear(&mut p, st.x + st.w / 2.0, st.center_y(), s);
+
     // Fullscreen.
     let fs = local(l.fullscreen);
     hover_disc(&mut p, fs, v.hover == Some(HoverKind::Fullscreen), s);
@@ -256,6 +266,19 @@ fn speaker(p: &mut Pixmap, cx: f32, cy: f32, s: f32, muted: bool, level: f32) {
         pb.quad_to(cx + 3.0 * s + r * 1.35, cy, cx + 3.0 * s + r * a.cos(), cy + r * a.sin());
         stroke(p, pb.finish(), &paint, 2.0 * s);
     }
+}
+
+fn gear(p: &mut Pixmap, cx: f32, cy: f32, s: f32) {
+    let paint = solid(rgba(WHITE, 1.0));
+    stroke(p, PathBuilder::from_circle(cx, cy, 5.4 * s), &paint, 2.1 * s);
+    let mut pb = PathBuilder::new();
+    for i in 0..8 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let (dx, dy) = (a.cos(), a.sin());
+        pb.move_to(cx + dx * 6.5 * s, cy + dy * 6.5 * s);
+        pb.line_to(cx + dx * 8.6 * s, cy + dy * 8.6 * s);
+    }
+    stroke(p, pb.finish(), &paint, 2.3 * s);
 }
 
 fn corners(p: &mut Pixmap, cx: f32, cy: f32, s: f32, inward: bool) {
@@ -407,6 +430,48 @@ pub fn mark_rgba(size: u32) -> Vec<u8> {
             [c.red(), c.green(), c.blue(), c.alpha()]
         })
         .collect()
+}
+
+/// The settings popover: a compact dark card anchored above the bottom bar.
+fn settings_panel(v: &View, fonts: &Fonts, resume_playback: bool) -> Option<Layer> {
+    let l = &v.layout;
+    let s = l.scale;
+    let panel = l.settings_panel;
+    let mut p = new_pixmap(panel.w, panel.h)?;
+    let (w, h) = (panel.w, panel.h);
+    let bg = if v.remote { Color::from_rgba8(24, 18, 16, 255) } else { Color::from_rgba8(20, 14, 12, 240) };
+    let border = if v.remote { Color::from_rgba8(64, 52, 48, 255) } else { rgba(WHITE, 0.14) };
+    fill(&mut p, rrect(0.0, 0.0, w, h, 10.0 * s), &solid(bg));
+    stroke(&mut p, rrect(0.5 * s, 0.5 * s, (w - s).max(0.0), (h - s).max(0.0), 9.5 * s), &solid(border), 1.0 * s);
+
+    if v.hover == Some(HoverKind::ResumeToggle) {
+        let row = l.resume_toggle;
+        let highlight = if v.remote { Color::from_rgba8(42, 32, 28, 255) } else { rgba(WHITE, 0.10) };
+        fill(&mut p, rrect(row.x - panel.x, row.y - panel.y, row.w, row.h, 6.0 * s), &solid(highlight));
+    }
+
+    let sw = 36.0 * s;
+    let sh = 20.0 * s;
+    let sx = (w - 16.0 * s - sw).max(16.0 * s);
+    let sy = (h - sh) / 2.0;
+
+    let label_max = (sx - 28.0 * s).max(0.0);
+    let px = 14.0 * s;
+    let label = ellipsize(fonts, "Resume playback", px, Weight::Semibold, label_max);
+    let width = p.width();
+    fonts.draw(p.data_mut(), width, &label, 16.0 * s, h / 2.0 + 5.0 * s, px, Weight::Semibold, WHITE, 0.95);
+
+    let track_paint = match (resume_playback, v.remote) {
+        (true, true) => solid(rgba(ORANGE, 1.0)),
+        (true, false) => burn(sx, sy, sx + sw, sy),
+        (false, true) => solid(Color::from_rgba8(72, 60, 56, 255)),
+        (false, false) => solid(rgba(WHITE, 0.24)),
+    };
+    fill(&mut p, rrect(sx, sy, sw, sh, sh / 2.0), &track_paint);
+    let knob_x = if resume_playback { sx + sw - 10.0 * s } else { sx + 10.0 * s };
+    fill(&mut p, PathBuilder::from_circle(knob_x, sy + sh / 2.0, 7.0 * s), &solid(rgba(WHITE, 1.0)));
+
+    Some(layer(p, panel.x, panel.y))
 }
 
 /// The update notice: a dark pill with an amber dot, top right.

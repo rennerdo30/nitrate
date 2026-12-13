@@ -6,6 +6,8 @@
 mod d3d;
 #[cfg(windows)]
 mod player;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod storage;
 #[cfg(windows)]
 mod update;
 
@@ -21,6 +23,7 @@ Usage: nitrate [OPTIONS] [FILE]
 Options:
   --mute           Start muted
   --start <SECS>   Start playing at SECS seconds
+  --no-resume      Start from the beginning and do not save playback position
   --pause          Open the file paused
   --smoke <SECS>   Play offscreen for SECS seconds, print timings, then exit
   --snapshot <PNG> Offscreen run that saves the final frame with controls
@@ -31,7 +34,7 @@ Options:
 
 Keys: Space or K play/pause, Left/Right seek 5 s (Shift: 1 s), J/L 10 s,
 Up/Down volume, M mute, F or double click fullscreen, Esc leave fullscreen,
-. and , frame step, Ctrl+O open, Ctrl+Shift+U install an available update.";
+. and , frame step, Ctrl+O open, Ctrl+, settings, Ctrl+Shift+U install an available update.";
 
 /// Options for a player run.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -41,6 +44,7 @@ pub struct Options {
     pub smoke: Option<f64>,
     pub snapshot: Option<String>,
     pub start: Option<f64>,
+    pub no_resume: bool,
     pub pause: bool,
     pub hover: Option<f64>,
 }
@@ -75,6 +79,7 @@ fn parse(args: &[String]) -> Command {
                 Some(secs) => options.start = Some(secs),
                 None => return Command::Bad("--start needs a number of seconds".into()),
             },
+            "--no-resume" => options.no_resume = true,
             "--pause" => options.pause = true,
             "--hover" => match it.next().and_then(|s| s.parse::<f64>().ok()).filter(|f| (0.0..=1.0).contains(f)) {
                 Some(f) => options.hover = Some(f),
@@ -182,6 +187,10 @@ mod tests {
         assert_eq!(
             parse(&args(&["--start", "90.5", "--pause", "a.mkv"])),
             Command::Play(Options { file: Some("a.mkv".into()), start: Some(90.5), pause: true, ..Options::default() })
+        );
+        assert_eq!(
+            parse(&args(&["--no-resume", "a.mkv"])),
+            Command::Play(Options { file: Some("a.mkv".into()), no_resume: true, ..Options::default() })
         );
         assert!(matches!(parse(&args(&["--start", "-1"])), Command::Bad(_)));
         assert!(matches!(parse(&args(&["--hover", "1.5"])), Command::Bad(_)));

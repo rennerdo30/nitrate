@@ -41,6 +41,10 @@ pub struct State {
     pub message: Option<String>,
     /// A small notice in the top right corner (an available update).
     pub notice: Option<String>,
+    /// Whether the settings popover is open.
+    pub settings_open: bool,
+    /// Whether playback positions are saved and resumed per file.
+    pub resume_playback: bool,
 }
 
 impl Default for State {
@@ -60,6 +64,8 @@ impl Default for State {
             dragging: None,
             message: None,
             notice: None,
+            settings_open: false,
+            resume_playback: true,
         }
     }
 }
@@ -73,6 +79,8 @@ pub enum Target {
     Mute,
     /// Fraction 0..=1 of the volume slider.
     Volume(f64),
+    Settings,
+    ResumeToggle,
     Fullscreen,
 }
 
@@ -114,7 +122,10 @@ pub struct Layout {
     pub time_x: f32,
     pub mute: Rect,
     pub volume: Rect,
+    pub settings: Rect,
     pub fullscreen: Rect,
+    pub settings_panel: Rect,
+    pub resume_toggle: Rect,
 }
 
 impl Layout {
@@ -130,10 +141,23 @@ impl Layout {
         let timeline = Rect { x: margin, y: timeline_y - 12.0 * s, w: (w - 2.0 * margin).max(0.0), h: 24.0 * s };
         let play = Rect { x: margin - 8.0 * s, y: row_y - button / 2.0, w: button, h: button };
         let fullscreen = Rect { x: w - margin - button + 8.0 * s, y: row_y - button / 2.0, w: button, h: button };
+        let settings = Rect { x: fullscreen.x - 4.0 * s - button, y: row_y - button / 2.0, w: button, h: button };
         let volume_w = 96.0 * s;
-        let volume = Rect { x: fullscreen.x - 12.0 * s - volume_w, y: row_y - 12.0 * s, w: volume_w, h: 24.0 * s };
+        let volume = Rect { x: settings.x - 12.0 * s - volume_w, y: row_y - 12.0 * s, w: volume_w, h: 24.0 * s };
         let mute = Rect { x: volume.x - 4.0 * s - button, y: row_y - button / 2.0, w: button, h: button };
         let top = Rect { x: 0.0, y: 0.0, w, h: (64.0 * s).min(h) };
+        let panel_w = (264.0 * s).min((w - 2.0 * margin).max(0.0));
+        let panel_h = (52.0 * s).min(h);
+        let panel_x = (w - margin - panel_w).max(0.0);
+        let panel_y = (bar.y - panel_h - 8.0 * s).max(0.0);
+        let settings_panel = Rect { x: panel_x, y: panel_y, w: panel_w, h: panel_h };
+        let pad = 6.0 * s;
+        let resume_toggle = Rect {
+            x: panel_x + pad,
+            y: panel_y + pad,
+            w: (panel_w - 2.0 * pad).max(0.0),
+            h: (panel_h - 2.0 * pad).max(0.0),
+        };
         Self {
             width,
             height,
@@ -145,11 +169,14 @@ impl Layout {
             time_x: play.x + button + 12.0 * s,
             mute,
             volume,
+            settings,
             fullscreen,
+            settings_panel,
+            resume_toggle,
         }
     }
 
-    /// What the pointer at (x, y) would act on.
+    /// What the pointer at (x, y) would act on in the bottom bar.
     pub fn hit(&self, x: f32, y: f32) -> Option<Target> {
         if self.play.contains(x, y) {
             Some(Target::PlayPause)
@@ -159,11 +186,18 @@ impl Layout {
             Some(Target::Mute)
         } else if self.volume.contains(x, y) {
             Some(Target::Volume(self.volume_fraction(x)))
+        } else if self.settings.contains(x, y) {
+            Some(Target::Settings)
         } else if self.fullscreen.contains(x, y) {
             Some(Target::Fullscreen)
         } else {
             None
         }
+    }
+
+    /// What the pointer at (x, y) would act on inside the open settings popover.
+    pub fn hit_panel(&self, x: f32, y: f32) -> Option<Target> {
+        if self.resume_toggle.contains(x, y) { Some(Target::ResumeToggle) } else { None }
     }
 
     pub fn timeline_fraction(&self, x: f32) -> f64 {
@@ -213,6 +247,8 @@ pub struct View {
     pub preview: Option<(u32, String)>,
     pub message: Option<String>,
     pub notice: Option<String>,
+    /// `Some(resume_playback)` while the settings popover is shown.
+    pub settings_panel: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +257,8 @@ pub enum HoverKind {
     Timeline,
     Mute,
     Volume,
+    Settings,
+    ResumeToggle,
     Fullscreen,
 }
 
@@ -229,12 +267,23 @@ impl View {
         let duration = if state.duration.is_finite() && state.duration > 0.0 { state.duration } else { 0.0 };
         let hours = duration >= 3600.0;
         let progress = if duration > 0.0 { (state.position / duration).clamp(0.0, 1.0) } else { 0.0 };
-        let target = state.dragging.or_else(|| state.pointer.and_then(|(x, y)| layout.hit(x, y)));
+        let target = state.dragging.or_else(|| {
+            state.pointer.and_then(|(x, y)| {
+                if state.settings_open
+                    && let Some(t) = layout.hit_panel(x, y)
+                {
+                    return Some(t);
+                }
+                if state.has_file { layout.hit(x, y) } else { None }
+            })
+        });
         let hover = target.map(|t| match t {
             Target::PlayPause => HoverKind::PlayPause,
             Target::Timeline(_) => HoverKind::Timeline,
             Target::Mute => HoverKind::Mute,
             Target::Volume(_) => HoverKind::Volume,
+            Target::Settings => HoverKind::Settings,
+            Target::ResumeToggle => HoverKind::ResumeToggle,
             Target::Fullscreen => HoverKind::Fullscreen,
         });
         let preview = match (state.has_file && duration > 0.0, target, state.pointer) {
@@ -244,7 +293,7 @@ impl View {
             }
             _ => None,
         };
-        let controls = state.controls_visible || !state.has_file;
+        let controls = state.controls_visible || !state.has_file || state.settings_open;
         Self {
             layout,
             controls,
@@ -265,6 +314,7 @@ impl View {
             preview,
             message: state.message.clone(),
             notice: state.notice.clone(),
+            settings_panel: state.settings_open.then_some(state.resume_playback),
         }
     }
 }
@@ -306,8 +356,12 @@ mod tests {
         assert_eq!(l.hit(x, y), Some(Target::PlayPause));
         let (x, y) = c(l.fullscreen);
         assert_eq!(l.hit(x, y), Some(Target::Fullscreen));
+        let (x, y) = c(l.settings);
+        assert_eq!(l.hit(x, y), Some(Target::Settings));
         let (x, y) = c(l.mute);
         assert_eq!(l.hit(x, y), Some(Target::Mute));
+        let (x, y) = c(l.resume_toggle);
+        assert_eq!(l.hit_panel(x, y), Some(Target::ResumeToggle));
         let (_, y) = c(l.timeline);
         assert_eq!(l.hit(l.timeline.x, y), Some(Target::Timeline(0.0)));
         match l.hit(l.timeline.x + l.timeline.w / 2.0, y) {
@@ -319,9 +373,9 @@ mod tests {
 
     #[test]
     fn controls_do_not_overlap() {
-        for (w, s) in [(640, 1.0), (1280, 1.0), (1920, 1.5), (3840, 2.0)] {
+        for (w, s) in [(480, 1.0), (640, 1.0), (1280, 1.0), (1920, 1.5), (3840, 2.0)] {
             let l = Layout::new(w, w * 9 / 16, s);
-            let rects = [l.play, l.mute, l.volume, l.fullscreen];
+            let rects = [l.play, l.mute, l.volume, l.settings, l.fullscreen];
             for (i, a) in rects.iter().enumerate() {
                 for b in &rects[i + 1..] {
                     let overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
@@ -383,5 +437,33 @@ mod tests {
         assert_eq!(rgba[3], 0, "corner outside the rounded tile is transparent");
         let mid = (32 * 64 + 32) * 4;
         assert_eq!(rgba[mid + 3], 255);
+    }
+
+    #[test]
+    fn settings_popover_paints_only_when_open_and_stays_in_bounds() {
+        let layout = Layout::new(800, 450, 1.0);
+        let closed_on = State { has_file: true, duration: 60.0, resume_playback: true, ..State::default() };
+        let closed_off = State { resume_playback: false, ..closed_on.clone() };
+        assert_eq!(
+            View::new(&closed_on, layout),
+            View::new(&closed_off, layout),
+            "changing resume_playback while closed must not trigger a repaint"
+        );
+
+        let open_on = State { settings_open: true, ..closed_on.clone() };
+        let open_off = State { settings_open: true, ..closed_off };
+        assert_ne!(View::new(&open_on, layout), View::new(&open_off, layout));
+
+        let a = paint(&View::new(&closed_on, layout), &Fonts::none());
+        let b = paint(&View::new(&open_on, layout), &Fonts::none());
+        assert_eq!(b.len(), a.len() + 1);
+        for l in &b {
+            assert!(l.x >= 0 && l.y >= 0);
+            assert!(l.x as u32 + l.width <= 800 && l.y as u32 + l.height <= 450);
+        }
+
+        let remote_open = State { remote: true, ..open_on };
+        let r = paint(&View::new(&remote_open, layout), &Fonts::none());
+        assert_eq!(r.len(), b.len());
     }
 }

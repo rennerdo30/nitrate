@@ -789,6 +789,7 @@ dependencies = [
  "nitrate-update",
  "png",
  "rfd",
+ "serde_json",
  "windows",
  "winit",
 ]

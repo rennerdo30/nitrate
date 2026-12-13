@@ -4,11 +4,15 @@
 
 use crate::Options;
 use crate::d3d::{Presenter, Started};
+use crate::storage::{self, PositionAction, PositionDisk, Settings};
 use crate::update;
 use nitrate_mpv::{EndReason, Event, Format, Libmpv, Mpv, Value};
 use nitrate_ui::{Fonts, Layout, State, Target, View};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -28,6 +32,8 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 
 enum UserEvent {
     MpvWakeup,
+    StoreLoaded(Settings),
+    OpenReady { seq: u64, path: String, key: Option<String>, resume_pos: Option<f64> },
     UpdateChecked(Result<update::Outcome, String>),
     UpdateStarted(Result<(), String>),
 }
@@ -41,6 +47,114 @@ const P_MUTE: u64 = 5;
 const P_TITLE: u64 = 6;
 const P_IDLE: u64 = 7;
 const P_HWDEC: u64 = 8;
+const P_EOF_REACHED: u64 = 9;
+
+enum StoreCmd {
+    PrepareOpen { seq: u64, path: String },
+    SavePosition { key: String, position: f64 },
+    ClearPosition { key: String },
+    SaveSettings(Settings),
+    Shutdown,
+}
+
+/// Runs all settings and playback-position disk I/O off the UI thread.
+struct StoreWorker {
+    tx: mpsc::Sender<StoreCmd>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl StoreWorker {
+    fn spawn(proxy: EventLoopProxy<UserEvent>) -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        let settings_path = storage::settings_path();
+        let positions_path = storage::positions_path();
+        let handle = std::thread::Builder::new().name("nitrate-store".into()).spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(move || {
+                let mut settings = settings_path.as_deref().map(Settings::load).unwrap_or_default();
+                let mut positions = positions_path.map(PositionDisk::load);
+                let _ = proxy.send_event(UserEvent::StoreLoaded(settings));
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        StoreCmd::PrepareOpen { seq, path } => {
+                            let key = storage::normalize_key(&path);
+                            let resume_pos = if settings.resume_playback {
+                                key.as_deref().and_then(|k| positions.as_mut().and_then(|d| d.get(k)))
+                            } else {
+                                None
+                            };
+                            let _ = proxy.send_event(UserEvent::OpenReady { seq, path, key, resume_pos });
+                        }
+                        StoreCmd::SavePosition { key, position } => {
+                            if let Some(disk) = positions.as_mut()
+                                && let Err(e) = disk.save_position(key, position, storage::unix_now())
+                            {
+                                eprintln!("nitrate: could not save playback position: {e}");
+                            }
+                        }
+                        StoreCmd::ClearPosition { key } => {
+                            if let Some(disk) = positions.as_mut()
+                                && let Err(e) = disk.clear_position(&key)
+                            {
+                                eprintln!("nitrate: could not clear playback position: {e}");
+                            }
+                        }
+                        StoreCmd::SaveSettings(next) => {
+                            settings = next;
+                            if let Some(path) = settings_path.as_deref()
+                                && let Err(e) = settings.save(path)
+                            {
+                                eprintln!("nitrate: could not save settings: {e}");
+                            }
+                        }
+                        StoreCmd::Shutdown => break,
+                    }
+                }
+            }));
+            if result.is_err() {
+                eprintln!("nitrate: storage worker crashed");
+            }
+        });
+        match handle {
+            Ok(thread) => Some(Self { tx, thread: Some(thread) }),
+            Err(e) => {
+                eprintln!("nitrate: could not start storage worker: {e}");
+                None
+            }
+        }
+    }
+
+    fn prepare_open(&self, seq: u64, path: String) -> Result<(), String> {
+        self.tx.send(StoreCmd::PrepareOpen { seq, path }).map_err(|_| "storage worker stopped".into())
+    }
+
+    fn save_position(&self, key: String, position: f64) {
+        let _ = self.tx.send(StoreCmd::SavePosition { key, position });
+    }
+
+    fn clear_position(&self, key: String) {
+        let _ = self.tx.send(StoreCmd::ClearPosition { key });
+    }
+
+    fn save_settings(&self, settings: Settings) {
+        let _ = self.tx.send(StoreCmd::SaveSettings(settings));
+    }
+
+    fn shutdown(mut self) {
+        let _ = self.tx.send(StoreCmd::Shutdown);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct CurrentFile {
+    key: Option<String>,
+    loaded: bool,
+    position_seen: bool,
+    eof_reached: bool,
+    last_saved_pos: Option<f64>,
+    last_saved_at: Instant,
+}
 
 struct App {
     options: Options,
@@ -61,6 +175,19 @@ struct App {
     finished: bool,
     proxy: EventLoopProxy<UserEvent>,
     update: Option<nitrate_update::Candidate>,
+    store: Option<StoreWorker>,
+    saved_settings: Settings,
+    no_resume_override: bool,
+    initial_start: Option<f64>,
+    pending_start: Option<f64>,
+    open_seq: u64,
+    current_file: Option<CurrentFile>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown_store();
+    }
 }
 
 pub fn run(options: Options) -> Result<(), String> {
@@ -90,9 +217,6 @@ pub fn run(options: Options) -> Result<(), String> {
     if options.pause {
         mpv.set_option("pause", "yes").map_err(|e| e.to_string())?;
     }
-    if let Some(start) = options.start {
-        mpv.set_option("start", &format!("{start}")).map_err(|e| e.to_string())?;
-    }
     mpv.initialize().map_err(|e| e.to_string())?;
     for (id, name, format) in [
         (P_TIME, "time-pos", Format::Double),
@@ -103,6 +227,7 @@ pub fn run(options: Options) -> Result<(), String> {
         (P_TITLE, "media-title", Format::String),
         (P_IDLE, "idle-active", Format::Flag),
         (P_HWDEC, "hwdec-current", Format::String),
+        (P_EOF_REACHED, "eof-reached", Format::Flag),
     ] {
         mpv.observe(id, name, format).map_err(|e| e.to_string())?;
     }
@@ -114,15 +239,22 @@ pub fn run(options: Options) -> Result<(), String> {
         let _ = wake.send_event(UserEvent::MpvWakeup);
     });
 
+    // Smoke/snapshot runs stay isolated from user data unless explicitly pointed
+    // at a data directory via NITRATE_DATA_DIR.
+    let use_store = options.smoke.is_none() || std::env::var_os("NITRATE_DATA_DIR").is_some();
+    let store = if use_store { StoreWorker::spawn(proxy.clone()) } else { None };
+
     let remote = is_remote_session();
     let smoke_until = options.smoke.map(|s| Instant::now() + Duration::from_secs_f64(s));
+    let no_resume_override = options.no_resume;
+    let initial_start = options.start;
     let mut app = App {
         options,
         mpv,
         window: None,
         presenter: None,
         started: None,
-        state: State { remote, ..State::default() },
+        state: State { remote, resume_playback: !no_resume_override, ..State::default() },
         fonts: Fonts::system(),
         last_view: None,
         last_activity: Instant::now(),
@@ -135,6 +267,13 @@ pub fn run(options: Options) -> Result<(), String> {
         finished: false,
         proxy,
         update: None,
+        store,
+        saved_settings: Settings::default(),
+        no_resume_override,
+        initial_start,
+        pending_start: None,
+        open_seq: 0,
+        current_file: None,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
@@ -159,8 +298,83 @@ impl App {
     }
 
     fn open(&mut self, path: &str) {
+        self.flush_current_position(true);
         self.state.message = None;
+        self.open_seq = self.open_seq.wrapping_add(1);
+        self.pending_start = self.initial_start.take();
+        if let Some(store) = &self.store
+            && store.prepare_open(self.open_seq, path.to_owned()).is_ok()
+        {
+            return;
+        }
+        let start = self.pending_start.take();
+        self.start_loadfile(path, None, start);
+    }
+
+    fn start_loadfile(&mut self, path: &str, key: Option<String>, start: Option<f64>) {
+        self.state.message = None;
+        self.state.position = start.unwrap_or(0.0);
+        self.state.duration = 0.0;
+        self.current_file = Some(CurrentFile {
+            key,
+            loaded: false,
+            position_seen: false,
+            eof_reached: false,
+            last_saved_pos: start,
+            last_saved_at: Instant::now(),
+        });
+        match start {
+            Some(secs) => self.command(&["set", "start", &format!("{secs:.3}")]),
+            None => self.command(&["set", "start", "none"]),
+        }
         self.command(&["loadfile", path, "replace"]);
+    }
+
+    fn flush_current_position(&mut self, force: bool) {
+        if !self.state.resume_playback {
+            return;
+        }
+        let Some(store) = &self.store else { return };
+        let Some(cur) = &mut self.current_file else { return };
+        if !cur.loaded || !cur.position_seen {
+            return;
+        }
+        let Some(key) = cur.key.clone() else { return };
+        match storage::classify_position(self.state.position, self.state.duration, cur.eof_reached) {
+            PositionAction::Clear => {
+                if force || cur.last_saved_pos.is_some() {
+                    store.clear_position(key);
+                    cur.last_saved_pos = None;
+                    cur.last_saved_at = Instant::now();
+                }
+            }
+            PositionAction::Save(pos) => {
+                if force || cur.last_saved_pos.is_none_or(|p| (pos - p).abs() >= 1.0) {
+                    store.save_position(key, pos);
+                    cur.last_saved_pos = Some(pos);
+                    cur.last_saved_at = Instant::now();
+                }
+            }
+        }
+    }
+
+    fn toggle_resume_playback(&mut self) {
+        self.no_resume_override = false;
+        self.state.resume_playback = !self.state.resume_playback;
+        self.saved_settings.resume_playback = self.state.resume_playback;
+        if let Some(store) = &self.store {
+            store.save_settings(self.saved_settings);
+        }
+        if self.state.resume_playback {
+            self.flush_current_position(true);
+        }
+    }
+
+    fn shutdown_store(&mut self) {
+        self.flush_current_position(true);
+        if let Some(store) = self.store.take() {
+            store.shutdown();
+        }
     }
 
     fn open_dialog(&mut self) {
@@ -213,27 +427,60 @@ impl App {
     fn drain_mpv(&mut self, event_loop: &ActiveEventLoop) {
         while let Some(event) = self.mpv.wait_event(0.0) {
             match event {
-                Event::Shutdown => event_loop.exit(),
+                Event::Shutdown => {
+                    self.shutdown_store();
+                    event_loop.exit();
+                }
                 Event::FileLoaded => {
                     self.state.has_file = true;
                     self.state.message = None;
+                    if let Some(cur) = &mut self.current_file {
+                        cur.loaded = true;
+                    }
                     self.activity();
                 }
                 Event::PlaybackRestart if self.first_frame.is_none() && self.state.has_file => {
                     self.first_frame = Some(self.launched.elapsed());
                 }
+                Event::EndFile { reason: EndReason::Eof, .. } => {
+                    if let Some(cur) = &mut self.current_file
+                        && cur.loaded
+                    {
+                        cur.eof_reached = true;
+                    }
+                    self.flush_current_position(true);
+                }
                 Event::EndFile { reason: EndReason::Error, error } => {
+                    self.current_file = None;
                     let why = error.map(|e| e.message).unwrap_or_else(|| "unknown error".into());
                     self.state.message = Some(format!("Can't play this file: {why}"));
                 }
                 Event::PropertyChange { id, value, .. } => match (id, value) {
-                    (P_TIME, Value::Double(t)) => self.state.position = t,
+                    (P_TIME, Value::Double(t)) => {
+                        self.state.position = t;
+                        let should_save = if let Some(cur) = &mut self.current_file
+                            && cur.loaded
+                        {
+                            cur.position_seen = true;
+                            self.state.dragging.is_none()
+                                && (self.state.paused || cur.last_saved_at.elapsed() >= storage::SAVE_INTERVAL)
+                        } else {
+                            false
+                        };
+                        if should_save {
+                            self.flush_current_position(false);
+                        }
+                    }
                     (P_TIME, Value::None) => self.state.position = 0.0,
                     (P_DURATION, Value::Double(d)) => self.state.duration = d,
                     (P_DURATION, Value::None) => self.state.duration = 0.0,
                     (P_PAUSE, Value::Flag(p)) => {
+                        let was_paused = self.state.paused;
                         self.state.paused = p;
                         self.activity();
+                        if p && !was_paused {
+                            self.flush_current_position(false);
+                        }
                     }
                     (P_VOLUME, Value::Double(v)) => self.state.volume = v,
                     (P_MUTE, Value::Flag(m)) => self.state.muted = m,
@@ -251,6 +498,20 @@ impl App {
                         }
                     }
                     (P_HWDEC, Value::String(h)) => self.hwdec = h,
+                    (P_EOF_REACHED, Value::Flag(eof)) => {
+                        let reached_now = if let Some(cur) = &mut self.current_file
+                            && cur.loaded
+                        {
+                            let changed = cur.eof_reached != eof;
+                            cur.eof_reached = eof;
+                            eof && changed
+                        } else {
+                            false
+                        };
+                        if reached_now {
+                            self.flush_current_position(true);
+                        }
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -260,10 +521,13 @@ impl App {
 
     fn refresh(&mut self) {
         let Some(layout) = self.layout() else { return };
-        let over_controls = self.state.pointer.is_some_and(|(x, y)| layout.over_controls(x, y));
+        let over_controls = self.state.pointer.is_some_and(|(x, y)| {
+            layout.over_controls(x, y) || (self.state.settings_open && layout.settings_panel.contains(x, y))
+        });
         let visible = !self.state.has_file
             || self.state.paused
             || self.state.dragging.is_some()
+            || self.state.settings_open
             || over_controls
             || self.last_activity.elapsed() < HIDE_AFTER;
         self.state.controls_visible = visible;
@@ -309,6 +573,7 @@ impl App {
             if self.hwdec.is_empty() { "no" } else { &self.hwdec },
             self.first_frame.map(|d| d.as_millis().to_string()).unwrap_or_else(|| "none".into()),
         );
+        self.shutdown_store();
         event_loop.exit();
     }
 }
@@ -376,6 +641,20 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::MpvWakeup => self.drain_mpv(event_loop),
+            UserEvent::StoreLoaded(settings) => {
+                self.saved_settings = settings;
+                if !self.no_resume_override {
+                    self.state.resume_playback = settings.resume_playback;
+                }
+            }
+            UserEvent::OpenReady { seq, path, key, resume_pos } => {
+                if seq != self.open_seq {
+                    return;
+                }
+                let explicit = self.pending_start.take();
+                let start = explicit.or(resume_pos.filter(|_| self.state.resume_playback));
+                self.start_loadfile(&path, key, start);
+            }
             UserEvent::UpdateChecked(result) => match result {
                 Ok(update::Outcome::Found(c)) => {
                     self.state.notice = Some(update::notice(&c.version));
@@ -387,7 +666,10 @@ impl ApplicationHandler<UserEvent> for App {
             },
             UserEvent::UpdateStarted(result) => match result {
                 // The setup waits for Nitrate to close, installs and starts it again.
-                Ok(()) => event_loop.exit(),
+                Ok(()) => {
+                    self.shutdown_store();
+                    event_loop.exit();
+                }
                 Err(e) => self.state.notice = Some(e),
             },
         }
@@ -395,7 +677,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.shutdown_store();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(p) = &self.presenter {
                     p.resize(size.width, size.height);
@@ -426,7 +711,33 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorLeft { .. } => self.state.pointer = None,
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 self.activity();
-                let hit = match (self.layout(), self.state.pointer) {
+                let layout = self.layout();
+                if self.state.settings_open {
+                    let panel_hit = match (layout, self.state.pointer) {
+                        (Some(l), Some((x, y))) => l.hit_panel(x, y),
+                        _ => None,
+                    };
+                    if panel_hit == Some(Target::ResumeToggle) {
+                        self.toggle_resume_playback();
+                        return;
+                    }
+                    let over_panel = match (layout, self.state.pointer) {
+                        (Some(l), Some((x, y))) => l.settings_panel.contains(x, y),
+                        _ => false,
+                    };
+                    if over_panel {
+                        return;
+                    }
+                    let bar_hit = match (layout, self.state.pointer) {
+                        (Some(l), Some((x, y))) if self.state.has_file => l.hit(x, y),
+                        _ => None,
+                    };
+                    self.state.settings_open = false;
+                    if bar_hit == Some(Target::Settings) || bar_hit.is_none() {
+                        return;
+                    }
+                }
+                let hit = match (layout, self.state.pointer) {
                     (Some(l), Some((x, y))) => l.hit(x, y),
                     _ => None,
                 };
@@ -443,6 +754,8 @@ impl ApplicationHandler<UserEvent> for App {
                         self.set_volume(f * 100.0);
                     }
                     Some(Target::Mute) => self.command(&["cycle", "mute"]),
+                    Some(Target::Settings) => self.state.settings_open = !self.state.settings_open,
+                    Some(Target::ResumeToggle) => self.toggle_resume_playback(),
                     Some(Target::Fullscreen) => self.toggle_fullscreen(),
                     None => {
                         if !self.state.has_file {
@@ -458,6 +771,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                 if let Some(Target::Timeline(f)) = self.state.dragging.take() {
                     self.seek_fraction(f, true);
+                    self.flush_current_position(false);
                 }
                 self.state.dragging = None;
             }
@@ -484,10 +798,12 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     Key::Named(NamedKey::ArrowUp) => self.set_volume(self.state.volume + 5.0),
                     Key::Named(NamedKey::ArrowDown) => self.set_volume(self.state.volume - 5.0),
+                    Key::Named(NamedKey::Escape) if self.state.settings_open => self.state.settings_open = false,
                     Key::Named(NamedKey::Escape) if self.state.fullscreen => self.toggle_fullscreen(),
                     Key::Named(NamedKey::Enter) if self.modifiers.alt_key() => self.toggle_fullscreen(),
                     Key::Character(c) => match (c.to_ascii_lowercase().as_str(), ctrl) {
                         ("o", true) => self.open_dialog(),
+                        (",", true) => self.state.settings_open = !self.state.settings_open,
                         ("u", true) if shift => self.install_update(),
                         ("f", false) => self.toggle_fullscreen(),
                         ("m", false) => self.command(&["cycle", "mute"]),
@@ -523,7 +839,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(t) = self.pending_click {
             consider(t + DOUBLE_CLICK);
         }
-        if self.state.controls_visible && self.state.has_file && !self.state.paused {
+        if self.state.controls_visible && self.state.has_file && !self.state.paused && !self.state.settings_open {
             consider(self.last_activity + HIDE_AFTER);
         }
         event_loop.set_control_flow(match next {

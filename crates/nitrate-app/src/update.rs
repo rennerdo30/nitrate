@@ -8,20 +8,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-/// Per-user data folder (not the roaming settings folder).
-fn data_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let d = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("nitrate"));
-    #[cfg(target_os = "macos")]
-    let d = std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support/nitrate"));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let d = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-        .map(|p| p.join("nitrate"));
-    d
-}
-
 /// Whether this copy was installed by the Nitrate setup (and so can update
 /// itself). Portable copies and development builds only report updates.
 pub fn installed() -> bool {
@@ -69,7 +55,7 @@ fn check(policy: &Policy) -> Result<Outcome, String> {
         return Ok(if policy.force { Outcome::Off(why.into()) } else { Outcome::Skipped });
     }
     let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
-    let Some(dir) = data_dir() else { return Ok(Outcome::Skipped) };
+    let Some(dir) = crate::storage::data_dir() else { return Ok(Outcome::Skipped) };
     let stamp = dir.join("update-check");
     if !policy.force && !nitrate_update::due(&stamp, SystemTime::now()) {
         return Ok(Outcome::Skipped);

@@ -28,6 +28,7 @@ path = "src/main.rs"
 [dependencies]
 nitrate-mpv.workspace = true
 nitrate-ui.workspace = true
+serde_json = "1.0.154"
 winit = "0.30.13"
 
 [target.'cfg(windows)'.dependencies]
