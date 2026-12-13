@@ -8,7 +8,8 @@ mod d3d;
 mod player;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod storage;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod update;
 
 use std::process::ExitCode;

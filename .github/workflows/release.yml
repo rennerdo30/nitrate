@@ -68,16 +68,28 @@ jobs:
             artifacts/installer/nitrate-*-windows-x64.zip
           if-no-files-found: error
 
+  macos:
+    name: macOS app, dmg and pkg
+    uses: ./.github/workflows/macos-package.yml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      verify_tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      config: installer/macos.json
+      arch: arm64
+      formats: app,zip,dmg,pkg
+      cargo_about_version: '0.9.3'
+      artifact_name: macos-arm64
+    secrets: inherit
+
   unix:
     name: ${{ matrix.name }} archive
-    # Off until macOS and Linux play video (docs/SPEC.md); CI still builds and
-    # tests them on every push. Re-enable here and in `needs` below.
+    # Off until Linux plays video (docs/SPEC.md); CI still builds and tests it
+    # on every push. Re-enable here and in `needs` below.
     if: ${{ false }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: macOS, os: macos-latest, suffix: macos-aarch64 }
           - { name: Linux, os: ubuntu-latest, suffix: linux-x86_64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -115,7 +127,7 @@ jobs:
 
   draft:
     name: draft release (owner publishes)
-    needs: [windows]
+    needs: [windows, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -144,8 +156,9 @@ jobs:
           awk -v v="$version" '$0 ~ "^## "v"[[:space:]]*$" {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md || true
           {
             echo
-            echo "**Install:** run the setup (per user, no admin rights), or unpack the zip for a portable copy. Windows 10 and 11, x64 with AVX2."
-            echo "Installed copies find updates themselves (Ctrl+Shift+U installs); every download is checked against SHA256SUMS.txt."
+            echo "**Install (Windows):** run nitrate-$version-setup.exe (per user, no admin rights), or unpack nitrate-$version-windows-x64.zip for a portable copy. Windows 10 and 11, x64 with AVX2."
+            echo "**Install (macOS, Apple Silicon):** open nitrate-$version-macos-arm64.dmg and drag Nitrate.app to Applications, run nitrate-$version-macos-arm64.pkg, or unpack nitrate-$version-macos-arm64.zip."
+            echo "Installed copies on Windows and macOS (in Applications or ~/Applications) update themselves; every download is checked against SHA256SUMS.txt."
           } >> notes.md
           flags=(--draft --verify-tag --title "Nitrate $RELEASE_TAG" --notes-file notes.md)
           case "$RELEASE_TAG" in *-*) flags+=(--prerelease) ;; esac
