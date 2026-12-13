@@ -56,6 +56,14 @@ jobs:
           $null = $toml -match '(?m)^\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"'
           $v = $Matches[1]
           ./scripts/test-installer.ps1 -Setup (Resolve-Path "artifacts/installer/nitrate-$v-setup.exe") -Version $v
+  macos-package:
+    name: macOS app and installers
+    uses: ./.github/workflows/macos-package.yml
+    with:
+      config: installer/macos.json
+      arch: arm64
+      formats: app,zip,dmg,pkg
+      artifact_name: nitrate-macos-arm64
   crates:
     name: crates.io readiness (package, no upload)
     runs-on: windows-latest

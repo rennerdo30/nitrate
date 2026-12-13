@@ -22,8 +22,9 @@ Built in Rust on libmpv. Fast locally, and fast over remote desktop.</p>
 
 Download the newest release from the [releases page](https://github.com/rennerdo30/nitrate/releases) or the [website](https://nitrate.renner.dev/#download):
 
-- **Setup** (`nitrate-<version>-setup.exe`): installs for your user only, without admin rights. Adds a Start menu entry, puts Nitrate under "Open with" for 21 video and audio types and lists it in Settings > Default apps, where you can make it the default player (the setup's finish page has a shortcut). Installed copies check for updates once a day; when one appears, **Ctrl+Shift+U** installs it.
-- **Portable** (`nitrate-<version>-windows-x64.zip`): unpack anywhere and run `nitrate.exe`. Changes nothing on the PC and doesn't update itself.
+- **Windows Setup** (`nitrate-<version>-setup.exe`): installs for your user only, without admin rights. Adds a Start menu entry, puts Nitrate under "Open with" for 21 video and audio types and lists it in Settings > Default apps, where you can make it the default player (the setup's finish page has a shortcut). Installed copies check for updates once a day; when one appears, **Ctrl+Shift+U** installs it.
+- **Windows Portable** (`nitrate-<version>-windows-x64.zip`): unpack anywhere and run `nitrate.exe`. Changes nothing on the PC and doesn't update itself.
+- **macOS** (`nitrate-<version>-macos-arm64.dmg`, `.pkg`, or `.zip`): open the `.dmg` and drag `Nitrate.app` to `Applications` (or run the `.pkg`). Copies in `/Applications` or `~/Applications` support in-app bundle self-updates against `SHA256SUMS.txt`. (Native macOS video playback is still in progress; `nitrate --mpv-info` checks `Contents/Frameworks` and Homebrew `libmpv`.)
 
 - **Cargo:** `cargo install nitrate-player --version 0.1.0-beta.1` installs the program `nitrate` ([crates.io](https://crates.io/crates/nitrate-player)). It needs `libmpv-2.dll` next to it or on `PATH`, and doesn't update itself.
 
@@ -69,7 +70,11 @@ The full plan, speed budgets and the rendering decision are in [`docs/SPEC.md`](
 ```bat
 scripts\run.bat path\to\video.mkv          :: Windows: build, fetch libmpv once, play
 scripts\run.bat -Release path\to\video.mkv :: optimized build
-scripts\package.bat                        :: setup, zip and checksums in artifacts\installer
+scripts\package.bat                        :: Windows setup, zip and checksums in artifacts\installer
+```
+
+```sh
+python3 scripts/package-macos.py           # macOS .app, .zip, .dmg, .pkg and checksums in artifacts/macos
 ```
 
 Nitrate loads libmpv at runtime, so building needs no mpv headers. Details: [`docs/BUILD.md`](docs/BUILD.md). Releases: [`docs/RELEASING.md`](docs/RELEASING.md). The screenshots come from the real player (`scripts/screenshots.ps1`, with Nitrate's own demo footage); the website lives in [`website/`](website/).

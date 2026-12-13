@@ -1,0 +1,47 @@
+{
+  "app_name": "Nitrate",
+  "display_name": "Nitrate",
+  "binary_name": "nitrate",
+  "archive_prefix": "nitrate",
+  "bundle_id": "dev.renner.nitrate",
+  "cargo_package": "nitrate-player",
+  "min_macos": "14.0",
+  "category": "public.app-category.video",
+  "formats": ["app", "zip", "dmg", "pkg"],
+  "version_args": ["--version"],
+  "version_output_template": "nitrate {version}",
+  "icon": {
+    "name": "Nitrate",
+    "ico": "crates/nitrate-app/nitrate.ico"
+  },
+  "licenses": {
+    "files": ["LICENSE"],
+    "about_template": "about.hbs"
+  },
+  "info_plist": {
+    "NSHighResolutionCapable": true,
+    "NSSupportsAutomaticGraphicsSwitching": true,
+    "CFBundleDocumentTypes": [
+      {
+        "CFBundleTypeName": "Media file",
+        "CFBundleTypeRole": "Viewer",
+        "LSHandlerRank": "Alternate",
+        "CFBundleTypeExtensions": [
+          "mkv", "mp4", "m4v", "mov", "webm", "avi", "wmv", "flv",
+          "ts", "m2ts", "mts", "mpg", "mpeg", "ogv", "3gp",
+          "mp3", "flac", "m4a", "ogg", "opus", "wav"
+        ]
+      }
+    ]
+  },
+  "dmg": {
+    "volume_name": "Nitrate {version}",
+    "include_license": true
+  },
+  "pkg": {
+    "identifier": "dev.renner.nitrate.pkg",
+    "install_location": "/Applications",
+    "allow_current_user_home": true,
+    "allow_local_system": true
+  }
+}

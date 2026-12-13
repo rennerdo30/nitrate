@@ -103,17 +103,41 @@ pub struct Libmpv {
 }
 
 impl Libmpv {
-    /// Loads libmpv from the executable's folder or the system search path.
-    pub fn load() -> Result<Self, LoadError> {
-        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    /// Builds the ordered list of libmpv paths to try for `exe_dir`.
+    ///
+    /// On macOS, searches next to the executable (`Contents/MacOS`), the app
+    /// bundle's `Contents/Frameworks` directory, standard Homebrew library
+    /// prefixes (`/opt/homebrew/lib`, `/usr/local/lib`), and finally bare names
+    /// through the dynamic loader.
+    pub fn search_paths(exe_dir: Option<&Path>) -> Vec<PathBuf> {
         let mut attempts: Vec<PathBuf> = Vec::new();
-        for name in candidate_names() {
-            if let Some(dir) = &exe_dir {
+        if let Some(dir) = exe_dir {
+            for name in candidate_names() {
+                attempts.push(dir.join(name));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(frameworks) = dir.parent().map(|p| p.join("Frameworks")) {
+                for name in candidate_names() {
+                    attempts.push(frameworks.join(name));
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        for prefix in ["/opt/homebrew/lib", "/usr/local/lib"] {
+            let dir = Path::new(prefix);
+            for name in candidate_names() {
                 attempts.push(dir.join(name));
             }
         }
         // Bare names go through the platform loader's own search.
         attempts.extend(candidate_names().iter().map(PathBuf::from));
+        attempts
+    }
+
+    /// Loads libmpv from the executable's folder or the system search path.
+    pub fn load() -> Result<Self, LoadError> {
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+        let attempts = Self::search_paths(exe_dir.as_deref());
         Self::load_from(&attempts)
     }
 
@@ -211,5 +235,22 @@ mod tests {
             Err(other) => panic!("unexpected error: {other}"),
             Ok(_) => panic!("a relative path was loaded"),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_search_paths_check_bundle_frameworks_and_homebrew() {
+        let exe_dir = Path::new("/Applications/Nitrate.app/Contents/MacOS");
+        let paths = Libmpv::search_paths(Some(exe_dir));
+        let pos = |p: &str| paths.iter().position(|x| x == Path::new(p));
+        let macos_bin = pos("/Applications/Nitrate.app/Contents/MacOS/libmpv.2.dylib").unwrap();
+        let frameworks = pos("/Applications/Nitrate.app/Contents/Frameworks/libmpv.2.dylib").unwrap();
+        let homebrew = pos("/opt/homebrew/lib/libmpv.2.dylib").unwrap();
+        let usr_local = pos("/usr/local/lib/libmpv.2.dylib").unwrap();
+        let bare = pos("libmpv.2.dylib").unwrap();
+        assert!(macos_bin < frameworks);
+        assert!(frameworks < homebrew);
+        assert!(homebrew < usr_local);
+        assert!(usr_local < bare);
     }
 }

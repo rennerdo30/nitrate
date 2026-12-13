@@ -25,6 +25,8 @@
       if (!r) return;
       link('setup', asset(r, /^nitrate-.*-setup\.exe$/));
       link('zip', asset(r, /^nitrate-.*-windows-x64\.zip$/));
+      link('macos-dmg', asset(r, /^nitrate-.*-macos-(arm64|universal)\.dmg$/));
+      link('macos-pkg', asset(r, /^nitrate-.*-macos-(arm64|universal)\.pkg$/));
       link('sums', asset(r, /^SHA256SUMS\.txt$/));
       var date = new Date(r.published_at);
       if (isNaN(date)) return;
