@@ -26,6 +26,7 @@ Prove the hardest part before building features: a window that plays a file thro
 - Audio and subtitle track menus, external subtitle loading, subtitle delay.
 - Playlist: folder, next and previous, shuffle and repeat.
 - Resume where you stopped.
+- The display stays awake while a video is playing, and can sleep again when playback is paused, finished or audio-only.
 - Fullscreen, always-on-top, picture-in-picture-style small window.
 - Keyboard shortcuts for everything, rebindable.
 - Settings window; mpv options pass through for power users.

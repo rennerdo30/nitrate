@@ -55,6 +55,8 @@ Open a file from Explorer, drop it on the window, press **Ctrl+O**, or start `ni
 
 Nitrate remembers the playback position per file and resumes automatically when reopened (clearing the saved position when the video finishes). Toggle it from the settings button or `Ctrl+,` (saved in `settings.json`; positions are stored in `positions.json`).
 
+While a video is playing, the screen stays on. Nitrate suspends display sleep and the screensaver until you pause, the file ends, or the current item is audio only.
+
 ## Goals
 
 - **Speed first.** The window appears instantly, seeking answers in the next frame, and a paused player uses no CPU at all.

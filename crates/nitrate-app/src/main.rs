@@ -6,6 +6,10 @@
 mod d3d;
 #[cfg(windows)]
 mod player;
+// The playback loop that takes the inhibit is Windows-only for now; the
+// platform inhibit and its tests still build on macOS and Linux.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod awake;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod storage;
 #[cfg(any(windows, target_os = "macos"))]
@@ -35,7 +39,8 @@ Options:
 
 Keys: Space or K play/pause, Left/Right seek 5 s (Shift: 1 s), J/L 10 s,
 Up/Down volume, M mute, F or double click fullscreen, Esc leave fullscreen,
-. and , frame step, Ctrl+O open, Ctrl+, settings, Ctrl+Shift+U install an available update.";
+. and , frame step, Ctrl+O open, Ctrl+, settings, Ctrl+Shift+U install an available update.
+The display stays awake while a video is playing.";
 
 /// Options for a player run.
 #[derive(Debug, Default, Clone, PartialEq)]
