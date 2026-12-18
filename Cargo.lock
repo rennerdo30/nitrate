@@ -784,6 +784,7 @@ name = "nitrate-player"
 version = "0.1.0-beta.2"
 dependencies = [
  "embed-resource",
+ "libc",
  "nitrate-mpv",
  "nitrate-ui",
  "nitrate-update",
