@@ -3,6 +3,7 @@
 //! a zero timeout (AGENTS.md rule 1). Video frames never pass through here.
 
 use crate::Options;
+use crate::awake::{self, Tracks, WakeController, WakeInput};
 use crate::d3d::{Presenter, Started};
 use crate::storage::{self, PositionAction, PositionDisk, Settings};
 use crate::update;
@@ -48,6 +49,9 @@ const P_TITLE: u64 = 6;
 const P_IDLE: u64 = 7;
 const P_HWDEC: u64 = 8;
 const P_EOF_REACHED: u64 = 9;
+const P_VID: u64 = 10;
+const P_VIDEO_IMAGE: u64 = 11;
+const P_VIDEO_ALBUMART: u64 = 12;
 
 enum StoreCmd {
     PrepareOpen { seq: u64, path: String },
@@ -182,6 +186,9 @@ struct App {
     pending_start: Option<f64>,
     open_seq: u64,
     current_file: Option<CurrentFile>,
+    tracks: Tracks,
+    wake: WakeController,
+    display_awake: bool,
 }
 
 impl Drop for App {
@@ -228,8 +235,18 @@ pub fn run(options: Options) -> Result<(), String> {
         (P_IDLE, "idle-active", Format::Flag),
         (P_HWDEC, "hwdec-current", Format::String),
         (P_EOF_REACHED, "eof-reached", Format::Flag),
+        (P_VID, "vid", Format::Int64),
     ] {
         mpv.observe(id, name, format).map_err(|e| e.to_string())?;
+    }
+    // Older libmpv builds may not expose the still-image flags. A missing
+    // property just means cover art is not distinguished from video.
+    for (id, name) in
+        [(P_VIDEO_IMAGE, "current-tracks/video/image"), (P_VIDEO_ALBUMART, "current-tracks/video/albumart")]
+    {
+        if let Err(error) = mpv.observe(id, name, Format::Flag) {
+            eprintln!("nitrate: not observing {name}: {error}");
+        }
     }
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
@@ -248,13 +265,14 @@ pub fn run(options: Options) -> Result<(), String> {
     let smoke_until = options.smoke.map(|s| Instant::now() + Duration::from_secs_f64(s));
     let no_resume_override = options.no_resume;
     let initial_start = options.start;
+    let start_paused = options.pause;
     let mut app = App {
         options,
         mpv,
         window: None,
         presenter: None,
         started: None,
-        state: State { remote, resume_playback: !no_resume_override, ..State::default() },
+        state: State { remote, paused: start_paused, resume_playback: !no_resume_override, ..State::default() },
         fonts: Fonts::system(),
         last_view: None,
         last_activity: Instant::now(),
@@ -274,6 +292,9 @@ pub fn run(options: Options) -> Result<(), String> {
         pending_start: None,
         open_seq: 0,
         current_file: None,
+        tracks: Tracks::default(),
+        wake: WakeController::spawn(),
+        display_awake: false,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
@@ -328,6 +349,25 @@ impl App {
             None => self.command(&["set", "start", "none"]),
         }
         self.command(&["loadfile", path, "replace"]);
+        self.sync_display_wake();
+    }
+
+    /// Hold the display awake only while a real video is playing. The worker
+    /// does the system call; this only sends when the answer changes.
+    fn sync_display_wake(&mut self) {
+        let (file_loaded, ended) = match &self.current_file {
+            Some(file) => (file.loaded, file.eof_reached),
+            None => (false, false),
+        };
+        let on = awake::display_should_stay_awake(WakeInput {
+            playing: awake::playback_is_active(self.state.has_file, file_loaded, ended),
+            paused: self.state.paused,
+            real_video: self.tracks.is_real_video(),
+        });
+        if on != self.display_awake {
+            self.display_awake = on;
+            self.wake.set(on);
+        }
     }
 
     fn flush_current_position(&mut self, force: bool) {
@@ -512,11 +552,18 @@ impl App {
                             self.flush_current_position(true);
                         }
                     }
+                    (P_VID, Value::Int64(vid)) => self.tracks.vid = vid,
+                    (P_VID, Value::None) => self.tracks.vid = 0,
+                    (P_VIDEO_IMAGE, Value::Flag(image)) => self.tracks.still_image = image,
+                    (P_VIDEO_IMAGE, Value::None) => self.tracks.still_image = false,
+                    (P_VIDEO_ALBUMART, Value::Flag(art)) => self.tracks.album_art = art,
+                    (P_VIDEO_ALBUMART, Value::None) => self.tracks.album_art = false,
                     _ => {}
                 },
                 _ => {}
             }
         }
+        self.sync_display_wake();
     }
 
     fn refresh(&mut self) {
