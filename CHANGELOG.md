@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The display stays awake during video playback (#7):** while a video is playing, Nitrate asks the system to keep the screen on, so it does not dim, start the screensaver, or turn off. Pausing, reaching the end, playing audio only (including cover art), or quitting releases that request. Windows, macOS and Linux each use the platform's own inhibit.
+
 ## 0.1.0-beta.2
 
 - **Remember and resume playback position per file (#6):** Nitrate saves each file's playback position in `positions.json` on a background worker thread (atomically, persisting across app and Windows restarts), resumes automatically when reopened, and clears the saved position when playback finishes. Toggle it from the settings button or `Ctrl+,` (stored in `settings.json`), or bypass for one launch with `--no-resume`.
