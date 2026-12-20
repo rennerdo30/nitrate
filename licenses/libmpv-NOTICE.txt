@@ -5,7 +5,7 @@ Nitrate's own code, and you may replace it with any compatible libmpv build
 (client API 2.x with the Direct3D 11 render API).
 
 What it is
-  mpv, commit fe753a7824 (2026-11-13), built as libmpv with its LGPL
+  mpv, commit af46702b05 (2026-12-19), built as libmpv with its LGPL
   configuration. The DLL contains FFmpeg and other libraries built in the
   same LGPL configuration.
 
@@ -14,8 +14,8 @@ Licence
   in LGPL-2.1.txt next to this file.
 
 Source code
-  mpv:              https://github.com/mpv-player/mpv/tree/fe753a7824
-  The build:        https://github.com/zhongfly/mpv-winbuild/releases/tag/2026-11-13-fe753a7824
+  mpv:              https://github.com/mpv-player/mpv/tree/af46702b05
+  The build:        https://github.com/zhongfly/mpv-winbuild/releases/tag/2026-12-19-af46702b05
   Build scripts and patches for the exact configuration, including FFmpeg and
   every bundled library and its version, are in that repository at that tag.
   If those links stop working, ask for the source at
