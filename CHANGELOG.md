@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- **The display stays awake during video playback (#7):** while a video is playing, Nitrate asks the system to keep the screen on, so it does not dim, start the screensaver, or turn off. Pausing, reaching the end, playing audio only (including cover art), or quitting releases that request. Windows, macOS and Linux each use the platform's own inhibit.
+## 0.1.0-beta.3
+
+- **The display stays awake during video playback (#7):** while a video is playing, Nitrate asks the system to keep the screen on, so it does not dim, start the screensaver, or turn off. Pausing, reaching the end, playing audio only (including cover art or still images), or quitting releases that request. Windows, macOS and Linux each use the platform's own inhibit on a background worker thread.
+- **macOS packaging and bundle self-update:** added Apple Silicon `.app`, `.dmg`, `.pkg` and `.zip` packaging with CI installer verification and in-bundle update support.
+- **Updated bundled Windows `libmpv-2.dll`:** updated the pinned LGPL build to `2026-12-19-af46702b05` (mpv `af46702b05`, client API 2.7 with D3D11 render API).
 
 ## 0.1.0-beta.2
 
