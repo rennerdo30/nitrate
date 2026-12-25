@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-beta.4
 
-- **Playback on macOS and Linux:** both now play video, with hardware decoding and the same controls as Windows, through mpv's OpenGL render API. They need an installed libmpv (`brew install mpv`, or the distribution's package). On macOS, files opened from Finder work, and Cmd works in place of Ctrl.
-- **Faster start:** the file is opened as soon as the player core is up, while the window, the graphics device and the fonts still load; before, each waited for the one before it. Compiled video shaders are kept between runs (at most 256 files). On Windows, only the hardware decoding bridge that is used gets loaded. While a file opens, the window no longer flashes "Drop a video here".
+- **Playback on macOS and Linux (new, little tested):** video with hardware decoding and the same controls as Windows, through mpv's OpenGL render API. They need an installed libmpv (`brew install mpv`, or the distribution's package). On macOS, files opened from Finder work, and Cmd works in place of Ctrl. Linux builds and passes its tests, but has not been tried on a real desktop yet; there is no Linux download.
+- **Faster start:** on the Windows test PC, a 1080p video shows its first frame 147 ms after launch instead of 428 ms (medians of 9 runs). The file is opened as soon as the player core is up, while the window, the graphics device and the fonts still load; before, each waited for the one before it. Compiled video shaders are kept between runs (at most 256 files). On Windows, only the hardware decoding bridge that is used gets loaded. While a file opens, the window no longer flashes "Drop a video here".
 - libmpv builds without scripting support work.
 - `--smoke` measures `first_frame_ms` from the start of the program to the first presented video frame, and prints each startup step.
 
