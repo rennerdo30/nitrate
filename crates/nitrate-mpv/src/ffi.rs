@@ -1,4 +1,4 @@
-//! The libmpv C declarations Nitrate uses (client.h, render.h,
+//! The libmpv C declarations Nitrate uses (client.h, render.h, render_gl.h,
 //! render_d3d11.h, client API 2.x). Values are checked against the headers of
 //! the mpv build in `docs/BUILD.md`.
 
@@ -6,6 +6,8 @@ use std::ffi::{c_char, c_double, c_int, c_void};
 
 pub type Handle = c_void;
 pub type RenderContext = c_void;
+
+pub const ERROR_OPTION_NOT_FOUND: c_int = -5;
 
 pub const FORMAT_NONE: c_int = 0;
 pub const FORMAT_STRING: c_int = 1;
@@ -26,6 +28,11 @@ pub const EVENT_PROPERTY_CHANGE: c_int = 22;
 
 pub const RENDER_PARAM_INVALID: c_int = 0;
 pub const RENDER_PARAM_API_TYPE: c_int = 1;
+pub const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
+pub const RENDER_PARAM_OPENGL_FBO: c_int = 3;
+pub const RENDER_PARAM_FLIP_Y: c_int = 4;
+pub const RENDER_PARAM_X11_DISPLAY: c_int = 8;
+pub const RENDER_PARAM_WL_DISPLAY: c_int = 9;
 pub const RENDER_PARAM_D3D11_INIT_PARAMS: c_int = 21;
 pub const RENDER_PARAM_D3D11_FBO: c_int = 22;
 pub const RENDER_UPDATE_FRAME: u64 = 1;
@@ -78,6 +85,20 @@ pub struct D3d11Fbo {
     pub tex: *mut c_void,
 }
 
+#[repr(C)]
+pub struct OpenGlInitParams {
+    pub get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    pub get_proc_address_ctx: *mut c_void,
+}
+
+#[repr(C)]
+pub struct OpenGlFbo {
+    pub fbo: c_int,
+    pub w: c_int,
+    pub h: c_int,
+    pub internal_format: c_int,
+}
+
 pub type WakeupFn = unsafe extern "C" fn(*mut c_void);
 
 /// Function pointers resolved from the loaded library. Valid while the
@@ -86,6 +107,9 @@ pub type WakeupFn = unsafe extern "C" fn(*mut c_void);
 pub struct Api {
     pub error_string: unsafe extern "C" fn(c_int) -> *const c_char,
     pub create: unsafe extern "C" fn() -> *mut Handle,
+    pub create_client: unsafe extern "C" fn(*mut Handle, *const c_char) -> *mut Handle,
+    pub destroy: unsafe extern "C" fn(*mut Handle),
+    pub hook_add: unsafe extern "C" fn(*mut Handle, u64, *const c_char, c_int) -> c_int,
     pub initialize: unsafe extern "C" fn(*mut Handle) -> c_int,
     pub terminate_destroy: unsafe extern "C" fn(*mut Handle),
     pub set_option_string: unsafe extern "C" fn(*mut Handle, *const c_char, *const c_char) -> c_int,
@@ -123,6 +147,9 @@ impl Api {
         Ok(Self {
             error_string: sym!("mpv_error_string"),
             create: sym!("mpv_create"),
+            create_client: sym!("mpv_create_client"),
+            destroy: sym!("mpv_destroy"),
+            hook_add: sym!("mpv_hook_add"),
             initialize: sym!("mpv_initialize"),
             terminate_destroy: sym!("mpv_terminate_destroy"),
             set_option_string: sym!("mpv_set_option_string"),

@@ -2,19 +2,20 @@
 // Redirected stdout still carries `--version` (the installer test relies on it).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod awake;
 #[cfg(windows)]
 mod d3d;
-#[cfg(windows)]
+#[cfg(not(windows))]
+mod gl;
+#[cfg(target_os = "macos")]
+mod open_files;
 mod player;
-// The playback loop that takes the inhibit is Windows-only for now; the
-// platform inhibit and its tests still build on macOS and Linux.
-#[cfg_attr(not(windows), allow(dead_code))]
-mod awake;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod storage;
 #[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code))]
 mod update;
+mod video;
+#[cfg(target_os = "macos")]
+mod warmup;
 
 use std::process::ExitCode;
 
@@ -40,6 +41,7 @@ Options:
 Keys: Space or K play/pause, Left/Right seek 5 s (Shift: 1 s), J/L 10 s,
 Up/Down volume, M mute, F or double click fullscreen, Esc leave fullscreen,
 . and , frame step, Ctrl+O open, Ctrl+, settings, Ctrl+Shift+U install an available update.
+On macOS, Cmd works in place of Ctrl.
 The display stays awake while a video is playing.";
 
 /// Options for a player run.
@@ -102,6 +104,7 @@ fn parse(args: &[String]) -> Command {
 }
 
 fn main() -> ExitCode {
+    let launched = std::time::Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse(&args) {
         Command::Version => {
@@ -122,7 +125,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Play(options) => play(options),
+        Command::Play(options) => play(options, launched),
         Command::Bad(message) => {
             eprintln!("{message}. Run `nitrate --help`.");
             ExitCode::from(2)
@@ -130,12 +133,15 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(windows)]
-fn play(options: Options) -> ExitCode {
-    match player::run(options) {
+fn play(options: Options, launched: std::time::Instant) -> ExitCode {
+    let interactive = options.smoke.is_none();
+    match player::run(options, launched) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            show_error(&error);
+            eprintln!("nitrate: {error}");
+            if interactive {
+                show_error(&error);
+            }
             ExitCode::FAILURE
         }
     }
@@ -145,7 +151,6 @@ fn play(options: Options) -> ExitCode {
 fn show_error(message: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows::core::HSTRING;
-    eprintln!("nitrate: {message}");
     // SAFETY: plain message box with owned strings.
     unsafe {
         MessageBoxW(
@@ -158,9 +163,12 @@ fn show_error(message: &str) {
 }
 
 #[cfg(not(windows))]
-fn play(_options: Options) -> ExitCode {
-    eprintln!("Nitrate {VERSION} plays on Windows so far; macOS and Linux follow (docs/SPEC.md).");
-    ExitCode::FAILURE
+fn show_error(message: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Nitrate")
+        .set_description(format!("Nitrate can't start.\n\n{message}"))
+        .show();
 }
 
 #[cfg(test)]

@@ -33,6 +33,8 @@ unsafe extern "C" {
     fn IOPMAssertionRelease(assertion_id: u32) -> i32;
 }
 
+// Held only to be dropped: that releases the assertions.
+#[allow(dead_code)]
 pub(super) struct Guard {
     display: Option<Assertion>,
     system: Option<Assertion>,
