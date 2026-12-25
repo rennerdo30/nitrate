@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build and start Nitrate (macOS, Linux). Playback is Windows-only so far;
-# this builds and runs the same binary, which says so.
+# Build and start Nitrate (macOS, Linux). Needs an installed libmpv.
 #   scripts/run.sh [--release] [FILE]
 set -euo pipefail
 cd "$(dirname "$0")/.."

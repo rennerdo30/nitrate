@@ -43,6 +43,8 @@ pub struct State {
     pub notice: Option<String>,
     /// Whether the settings popover is open.
     pub settings_open: bool,
+    /// A file is on its way: no "drop a video here" until it is loaded.
+    pub opening: bool,
     /// Whether playback positions are saved and resumed per file.
     pub resume_playback: bool,
 }
@@ -65,6 +67,7 @@ impl Default for State {
             message: None,
             notice: None,
             settings_open: false,
+            opening: false,
             resume_playback: true,
         }
     }
@@ -234,6 +237,7 @@ pub struct View {
     pub controls: bool,
     pub remote: bool,
     pub has_file: bool,
+    pub opening: bool,
     pub paused: bool,
     pub title: String,
     pub time_text: String,
@@ -299,6 +303,7 @@ impl View {
             controls,
             remote: state.remote,
             has_file: state.has_file,
+            opening: state.opening && !state.has_file,
             paused: state.paused,
             title: state.title.clone(),
             time_text: if state.has_file {
@@ -465,5 +470,14 @@ mod tests {
         let remote_open = State { remote: true, ..open_on };
         let r = paint(&View::new(&remote_open, layout), &Fonts::none());
         assert_eq!(r.len(), b.len());
+    }
+
+    #[test]
+    fn an_opening_file_hides_the_welcome_but_not_an_error() {
+        let layout = Layout::new(1280, 720, 1.0);
+        let mut state = State { opening: true, ..State::default() };
+        assert!(paint(&View::new(&state, layout), &Fonts::none()).is_empty());
+        state.message = Some("Can't play this file".into());
+        assert_eq!(paint(&View::new(&state, layout), &Fonts::none()).len(), 1);
     }
 }

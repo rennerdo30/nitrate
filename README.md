@@ -16,7 +16,7 @@ Built in Rust on libmpv. Fast locally, and fast over remote desktop.</p>
 
 ![Nitrate playing a film, with the timeline, the hover time, play, time, volume and fullscreen controls](docs/images/playing.webp)
 
-> **Status: beta, Windows only.** Nitrate plays files on Windows 10 and 11 with hardware decoding, its own controls, file types and updates. Playlists, track menus and settings are still to come; macOS and Linux build but don't play yet.
+> **Status: beta.** Nitrate plays files on Windows 10 and 11 and, new and less tested, on macOS and Linux, with hardware decoding, its own controls, file types and updates. Playlists, track menus and settings are still to come.
 
 ## Install
 
@@ -24,7 +24,7 @@ Download the newest release from the [releases page](https://github.com/rennerdo
 
 - **Windows Setup** (`nitrate-<version>-setup.exe`): installs for your user only, without admin rights. Adds a Start menu entry, puts Nitrate under "Open with" for 21 video and audio types and lists it in Settings > Default apps, where you can make it the default player (the setup's finish page has a shortcut). Installed copies check for updates once a day; when one appears, **Ctrl+Shift+U** installs it.
 - **Windows Portable** (`nitrate-<version>-windows-x64.zip`): unpack anywhere and run `nitrate.exe`. Changes nothing on the PC and doesn't update itself.
-- **macOS** (`nitrate-<version>-macos-arm64.dmg`, `.pkg`, or `.zip`): open the `.dmg` and drag `Nitrate.app` to `Applications` (or run the `.pkg`). Copies in `/Applications` or `~/Applications` support in-app bundle self-updates against `SHA256SUMS.txt`. (Native macOS video playback is still in progress; `nitrate --mpv-info` checks `Contents/Frameworks` and Homebrew `libmpv`.)
+- **macOS** (`nitrate-<version>-macos-arm64.dmg`, `.pkg`, or `.zip`): open the `.dmg` and drag `Nitrate.app` to `Applications` (or run the `.pkg`). Copies in `/Applications` or `~/Applications` support in-app bundle self-updates against `SHA256SUMS.txt`. Playback needs libmpv, which the app does not bundle yet: `brew install mpv`. `nitrate --mpv-info` shows which one it finds.
 
 - **Cargo:** `cargo install nitrate-player --version 0.1.0-beta.1` installs the program `nitrate` ([crates.io](https://crates.io/crates/nitrate-player)). It needs `libmpv-2.dll` next to it or on `PATH`, and doesn't update itself.
 
