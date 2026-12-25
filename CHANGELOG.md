@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
+
+The first stable release. Windows 10 and 11 are the main platform; playback on macOS and Linux is newer and less tested.
 
 - **Own title bar on Windows:** the video now reaches the top edge of the window, with minimise, maximise and close buttons in the style of Windows 11 drawn over it. They show and hide with the other controls. Snap layouts, dragging to a screen edge, double click to maximise, the right-click menu, the shadow and rounded corners stay the system's own.
 
