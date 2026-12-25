@@ -35,7 +35,7 @@ impl Surface {
         event_loop: &ActiveEventLoop,
         attrs: WindowAttributes,
     ) -> Result<(Window, WindowTarget), String> {
-        let window = event_loop.create_window(attrs).map_err(|e| e.to_string())?;
+        let window = crate::titlebar::create_window(event_loop, attrs)?;
         let hwnd = match window.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
             _ => return Err("no Win32 window handle".into()),

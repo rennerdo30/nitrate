@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Own title bar on Windows:** the video now reaches the top edge of the window, with minimise, maximise and close buttons in the style of Windows 11 drawn over it. They show and hide with the other controls. Snap layouts, dragging to a screen edge, double click to maximise, the right-click menu, the shadow and rounded corners stay the system's own.
+
 ## 0.1.0-beta.4
 
 - **Playback on macOS and Linux (new, little tested):** video with hardware decoding and the same controls as Windows, through mpv's OpenGL render API. They need an installed libmpv (`brew install mpv`, or the distribution's package). On macOS, files opened from Finder work, and Cmd works in place of Ctrl. Linux builds and passes its tests, but has not been tried on a real desktop yet; there is no Linux download.
