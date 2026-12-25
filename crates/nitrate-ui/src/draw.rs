@@ -1,13 +1,15 @@
 //! Drawing the layers with tiny-skia. Coordinates are physical pixels.
 
 use crate::text::Weight;
-use crate::{AMBER, CRIMSON, Fonts, HoverKind, Layer, ORANGE, Rect, View};
+use crate::{AMBER, CRIMSON, Fonts, HoverKind, Layer, ORANGE, Rect, View, WindowButton, WindowButtons};
 use tiny_skia::{
     BlendMode, Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder, Pixmap,
     PixmapPaint, Point, Shader, SpreadMode, Stroke, Transform,
 };
 
 const WHITE: [u8; 3] = [0xFF, 0xF6, 0xEE];
+/// The red of a hovered close button in Windows 11.
+const CLOSE_RED: [u8; 3] = [0xC4, 0x2B, 0x1C];
 
 fn rgba(c: [u8; 3], a: f32) -> Color {
     Color::from_rgba8(c[0], c[1], c[2], (a.clamp(0.0, 1.0) * 255.0).round() as u8)
@@ -116,6 +118,11 @@ pub fn paint(view: &View, fonts: &Fonts) -> Vec<Layer> {
         layers.push(l);
     }
     if let Some(l) = centre(view, fonts) {
+        layers.push(l);
+    }
+    if let Some(buttons) = view.window_buttons
+        && let Some(l) = window_buttons(view, buttons)
+    {
         layers.push(l);
     }
     layers
@@ -316,7 +323,7 @@ fn ellipsize(fonts: &Fonts, text: &str, px: f32, weight: Weight, max: f32) -> St
 }
 
 fn title(v: &View, fonts: &Fonts) -> Option<Layer> {
-    if v.title.is_empty() {
+    if v.title.is_empty() && v.window_buttons.is_none() {
         return None;
     }
     let l = &v.layout;
@@ -327,11 +334,78 @@ fn title(v: &View, fonts: &Fonts) -> Option<Layer> {
     } else {
         vertical_scrim(&mut p, 0.62, 0.0);
     }
-    let px = 15.0 * s;
-    let text = ellipsize(fonts, &v.title, px, Weight::Semibold, l.top.w - 48.0 * s);
+    // In line with the window buttons, or a little lower without them.
+    let (px, right, baseline) = match v.window_buttons {
+        Some(_) => (14.0 * s, l.window_buttons.x, 21.0 * s),
+        None => (15.0 * s, l.top.w, 36.0 * s),
+    };
+    let text = ellipsize(fonts, &v.title, px, Weight::Semibold, right - 48.0 * s);
     let width = p.width();
-    fonts.draw(p.data_mut(), width, &text, 24.0 * s, 36.0 * s, px, Weight::Semibold, WHITE, 0.95);
+    fonts.draw(p.data_mut(), width, &text, 24.0 * s, baseline, px, Weight::Semibold, WHITE, 0.95);
     Some(layer(p, 0.0, 0.0))
+}
+
+/// Minimise, maximise or restore, and close, drawn like Windows 11 does.
+fn window_buttons(v: &View, state: WindowButtons) -> Option<Layer> {
+    let r = v.layout.window_buttons;
+    let s = v.layout.scale;
+    let mut p = new_pixmap(r.w, r.h)?;
+    let button_w = r.w / WindowButton::ALL.len() as f32;
+    // One-pixel lines at 100 %, on whole pixels so they stay sharp.
+    let line = s.round().max(1.0);
+    let half = (5.0 * s).round();
+    let snap = |v: f32| v.floor() + if line as u32 % 2 == 1 { 0.5 } else { 0.0 };
+    for (i, button) in WindowButton::ALL.into_iter().enumerate() {
+        let x = i as f32 * button_w;
+        let hovered = state.hover == Some(button);
+        let close = button == WindowButton::Close;
+        if hovered {
+            let background = match (close, state.pressed, v.remote) {
+                (true, false, _) => rgba(CLOSE_RED, 1.0),
+                (true, true, false) => rgba(CLOSE_RED, 0.85),
+                (true, true, true) => Color::from_rgba8(0xA8, 0x25, 0x18, 255),
+                (false, false, false) => rgba(WHITE, 0.16),
+                (false, true, false) => rgba(WHITE, 0.09),
+                (false, false, true) => Color::from_rgba8(54, 44, 40, 255),
+                (false, true, true) => Color::from_rgba8(36, 28, 25, 255),
+            };
+            fill(&mut p, rrect(x, 0.0, button_w, r.h, 0.0), &solid(background));
+        }
+        let icon = solid(rgba(WHITE, if state.inactive && !hovered { 0.5 } else { 1.0 }));
+        let (cx, cy) = (snap(x + button_w / 2.0), snap(r.h / 2.0));
+        match button {
+            WindowButton::Minimize => {
+                let y = cy - line / 2.0;
+                fill(&mut p, rrect(cx - half, y, 2.0 * half, line, 0.0), &icon);
+            }
+            WindowButton::Maximize if state.maximized => {
+                // The front window, and the edge of the one behind it.
+                let (back, corner) = ((2.0 * s).round(), 1.5 * s);
+                let size = 2.0 * half - back;
+                stroke(&mut p, rrect(cx - half, cy - half + back, size, size, corner), &icon, line);
+                let (left, top, right) = (cx - half + back, cy - half, cx + half);
+                let round = 2.5 * s;
+                let mut pb = PathBuilder::new();
+                pb.move_to(left, top);
+                pb.line_to(right - round, top);
+                pb.quad_to(right, top, right, top + round);
+                pb.line_to(right, cy + half - back);
+                stroke(&mut p, pb.finish(), &icon, line);
+            }
+            WindowButton::Maximize => {
+                stroke(&mut p, rrect(cx - half, cy - half, 2.0 * half, 2.0 * half, 1.5 * s), &icon, line);
+            }
+            WindowButton::Close => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx - half, cy - half);
+                pb.line_to(cx + half, cy + half);
+                pb.move_to(cx + half, cy - half);
+                pb.line_to(cx - half, cy + half);
+                stroke(&mut p, pb.finish(), &icon, 1.1 * line);
+            }
+        }
+    }
+    Some(layer(p, r.x, r.y))
 }
 
 fn centre(v: &View, fonts: &Fonts) -> Option<Layer> {
@@ -492,5 +566,6 @@ fn notice(v: &View, fonts: &Fonts) -> Option<Layer> {
     fill(&mut p, PathBuilder::from_circle(16.0 * s, h / 2.0, 4.0 * s), &solid(rgba(AMBER, 1.0)));
     let width = p.width();
     fonts.draw(p.data_mut(), width, text, 28.0 * s, h / 2.0 + 4.5 * s, px, Weight::Semibold, WHITE, 0.95);
-    Some(layer(p, l.width as f32 - w - 16.0 * s, 16.0 * s))
+    let y = if v.window_buttons.is_some() { l.title_bar.h + 8.0 * s } else { 16.0 * s };
+    Some(layer(p, l.width as f32 - w - 16.0 * s, y))
 }
