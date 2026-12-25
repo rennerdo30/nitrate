@@ -10,6 +10,8 @@
 use crate::Options;
 use crate::awake::{self, Tracks, WakeController, WakeInput};
 use crate::storage::{self, PositionAction, PositionDisk, Settings};
+#[cfg(windows)]
+use crate::titlebar;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::update;
 use crate::video::{MpvSlot, Presenter, Started};
@@ -58,6 +60,8 @@ enum UserEvent {
     FilePicked(String),
     #[cfg(target_os = "macos")]
     OpenedFromFinder,
+    #[cfg(windows)]
+    TitleBar(titlebar::Pointer),
     #[cfg(any(windows, target_os = "macos"))]
     UpdateChecked(Result<update::Outcome, String>),
     #[cfg(any(windows, target_os = "macos"))]
@@ -286,6 +290,8 @@ struct App {
     tracks: Tracks,
     wake: WakeController,
     display_awake: bool,
+    /// The pointer is in the title bar, where winit does not see it (Windows).
+    over_title_bar: bool,
 }
 
 impl Drop for App {
@@ -590,6 +596,7 @@ impl Boot {
             tracks: Tracks::default(),
             wake: WakeController::spawn(),
             display_awake: false,
+            over_title_bar: false,
         };
         if let Some((file, start)) = opened {
             app.pending_start = None;
@@ -635,6 +642,9 @@ impl Shell {
         let attrs = window_attributes(offscreen);
         let window = match presenter {
             Some(presenter) => presenter.create_window(event_loop, attrs)?,
+            #[cfg(windows)]
+            None => titlebar::create_window(event_loop, attrs)?,
+            #[cfg(not(windows))]
             None => event_loop.create_window(attrs).map_err(|e| e.to_string())?,
         };
         self.finish_boot();
@@ -696,6 +706,11 @@ pub fn run(options: Options, launched: Instant) -> Result<(), String> {
             eprintln!("nitrate: files opened from Finder are ignored: {e}");
         }
     }
+    #[cfg(windows)]
+    {
+        let outbox = boot.outbox.clone();
+        titlebar::listen(move |pointer| outbox.send(UserEvent::TitleBar(pointer)));
+    }
     boot.outbox.connect(event_loop.create_proxy());
     let mut shell = Shell { boot: Some(boot), app: None, error: None };
     event_loop.run_app(&mut shell).map_err(|e| e.to_string())?;
@@ -730,6 +745,8 @@ fn window_attributes(offscreen: bool) -> WindowAttributes {
     #[cfg(windows)]
     let attrs = {
         use winit::platform::windows::WindowAttributesExtWindows;
+        // The frame and the system menu match the player, which is always dark.
+        let attrs = attrs.with_theme(Some(winit::window::Theme::Dark));
         let icon = winit::window::Icon::from_rgba(nitrate_ui::mark_rgba(64), 64, 64).ok();
         let attrs = attrs.with_window_icon(icon.clone()).with_taskbar_icon(icon);
         if offscreen { attrs.with_position(OFFSCREEN).with_skip_taskbar(true).with_active(false) } else { attrs }
@@ -1071,6 +1088,7 @@ impl App {
             || self.state.dragging.is_some()
             || self.state.settings_open
             || over_controls
+            || self.over_title_bar
             || self.last_activity.elapsed() < HIDE_AFTER;
         self.state.controls_visible = visible;
         if let Some(w) = &self.window {
@@ -1139,6 +1157,12 @@ fn pick_file() -> Option<String> {
 
 impl App {
     fn window_created(&mut self, window: Window) {
+        #[cfg(windows)]
+        if titlebar::is_ours() {
+            let inactive = self.smoke_until.is_none() && !window.has_focus();
+            self.state.window_buttons =
+                Some(nitrate_ui::WindowButtons { maximized: window.is_maximized(), inactive, ..Default::default() });
+        }
         self.window = Some(window);
         self.marks.set(|m| &mut m.window);
         #[cfg(any(windows, target_os = "macos"))]
@@ -1186,6 +1210,17 @@ impl App {
                     self.open(&path);
                 }
             }
+            #[cfg(windows)]
+            UserEvent::TitleBar(pointer) => {
+                self.over_title_bar = pointer.over;
+                if pointer.over {
+                    self.activity();
+                }
+                if let Some(buttons) = &mut self.state.window_buttons {
+                    buttons.hover = pointer.button;
+                    buttons.pressed = pointer.pressed;
+                }
+            }
             #[cfg(any(windows, target_os = "macos"))]
             UserEvent::UpdateChecked(result) => match result {
                 Ok(update::Outcome::Found(c)) => {
@@ -1217,6 +1252,14 @@ impl App {
             WindowEvent::Resized(size) => {
                 if let Some(p) = &self.presenter {
                     p.resize(size.width, size.height);
+                }
+                if let (Some(buttons), Some(w)) = (&mut self.state.window_buttons, &self.window) {
+                    buttons.maximized = w.is_maximized();
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                if let Some(buttons) = &mut self.state.window_buttons {
+                    buttons.inactive = !focused;
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),

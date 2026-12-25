@@ -11,6 +11,8 @@ mod gl;
 mod open_files;
 mod player;
 mod storage;
+#[cfg(windows)]
+mod titlebar;
 #[cfg(any(windows, target_os = "macos"))]
 mod update;
 mod video;
