@@ -28,17 +28,37 @@ path = "src/main.rs"
 [dependencies]
 nitrate-mpv.workspace = true
 nitrate-ui.workspace = true
+png = "0.18.1"
 serde_json = "1.0.154"
 winit = "0.30.13"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 nitrate-update.workspace = true
 
+# The OpenGL video path (src/gl).
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+glow = "0.18.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libloading = "0.9.1"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSOpenGL",
+    "NSOpenGLView",
+    "NSResponder",
+    "NSView",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
+rfd = { version = "0.18.0", default-features = false }
+
 [target.'cfg(target_os = "linux")'.dependencies]
+glutin = { version = "0.32.3", default-features = false, features = ["egl", "glx", "wayland", "x11"] }
 libc = "0.2.191"
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(windows)'.dependencies]
-png = "0.18.1"
 rfd = { version = "0.18.0", default-features = false }
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",

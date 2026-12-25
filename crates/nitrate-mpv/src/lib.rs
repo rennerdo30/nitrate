@@ -90,8 +90,8 @@ mod client;
 mod ffi;
 mod render;
 
-pub use client::{EndReason, Error, Event, Format, Mpv, Value};
-pub use render::RenderContext;
+pub use client::{EndReason, Error, Event, Format, LoadGate, Mpv, Value};
+pub use render::{NativeDisplay, RenderContext};
 
 /// A loaded libmpv.
 pub struct Libmpv {

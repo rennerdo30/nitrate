@@ -24,6 +24,9 @@ pub const END_MARGIN_SECS: f64 = 1.0;
 /// How often the current position is saved during uninterrupted playback.
 pub const SAVE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Compiled shaders kept on disk; mpv adds files but never removes any.
+pub const MAX_SHADER_FILES: usize = 256;
+
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024;
 const STORE_VERSION: u64 = 1;
@@ -72,6 +75,34 @@ pub fn settings_path() -> Option<PathBuf> {
 
 pub fn positions_path() -> Option<PathBuf> {
     data_dir().map(|d| d.join("positions.json"))
+}
+
+/// Where mpv keeps compiled shaders between runs.
+pub fn shader_cache_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("shader-cache"))
+}
+
+/// Deletes the oldest files in `dir` until at most `max` are left. A missing
+/// folder is empty.
+pub fn prune_files(dir: &Path, max: usize) -> Result<(), String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(|m| m.is_file())?;
+            Some((meta.modified().unwrap_or(UNIX_EPOCH), entry.path()))
+        })
+        .collect();
+    files.sort();
+    let surplus = files.len().saturating_sub(max);
+    for (_, path) in files.into_iter().take(surplus) {
+        fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// User settings persisted in `settings.json`.
@@ -582,5 +613,22 @@ mod tests {
         assert_eq!(k1, k2);
         assert_eq!(normalize_key("https://example.com/v.mp4"), None);
         assert_eq!(normalize_key(""), None);
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_files() {
+        let dir = std::env::temp_dir().join(format!("nitrate-prune-{}", std::process::id()));
+        prune_files(&dir, 2).expect("a missing folder is empty");
+        fs::create_dir_all(dir.join("folder")).unwrap();
+        for age in 0..5u64 {
+            let file = File::create(dir.join(format!("shader-{age}"))).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age * 60)).unwrap();
+        }
+        prune_files(&dir, 2).unwrap();
+        let mut left: Vec<_> =
+            fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["folder", "shader-0", "shader-1"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

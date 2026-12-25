@@ -4,7 +4,7 @@ A fast, modern media player built in Rust on libmpv. Video goes from the hardwar
 
 ![Nitrate playing a film, with the timeline, the hover time, play, time, volume and fullscreen controls](https://raw.githubusercontent.com/rennerdo30/nitrate/main/docs/images/playing.webp)
 
-**Status: beta, plays on Windows 10 and 11.** On macOS and Linux it builds, but doesn't play yet.
+**Status: beta.** Plays on Windows 10 and 11 and, new and less tested, on macOS and Linux (both need an installed libmpv).
 
 ## Install
 

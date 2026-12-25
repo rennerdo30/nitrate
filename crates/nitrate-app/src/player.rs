@@ -1,30 +1,47 @@
-//! The player window (Windows): input, mpv events and the controls. The UI
-//! thread never waits for mpv: it sends async commands and reads events with
-//! a zero timeout (AGENTS.md rule 1). Video frames never pass through here.
+//! The player window: input, mpv events and the controls. The UI thread never
+//! waits for mpv: it sends async commands and reads events with a zero
+//! timeout (AGENTS.md rule 1). Video frames never pass through here.
+//!
+//! Startup runs in parallel ([`run`]): fonts, saved positions, the graphics
+//! device and libmpv load on workers while this thread starts the window
+//! system. The file is opened as soon as the player core exists, usually
+//! before there is a window.
 
 use crate::Options;
 use crate::awake::{self, Tracks, WakeController, WakeInput};
-use crate::d3d::{Presenter, Started};
 use crate::storage::{self, PositionAction, PositionDisk, Settings};
+#[cfg(any(windows, target_os = "macos"))]
 use crate::update;
+use crate::video::{MpvSlot, Presenter, Started};
 use nitrate_mpv::{EndReason, Event, Format, Libmpv, Mpv, Value};
 use nitrate_ui::{Fonts, Layout, State, Target, View};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::LogicalSize;
+#[cfg(any(windows, target_os = "macos"))]
+use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{Fullscreen, Icon, Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 const HIDE_AFTER: Duration = Duration::from_millis(2500);
 const DOUBLE_CLICK: Duration = Duration::from_millis(300);
+/// `open_seq` of the file on the command line.
+const FIRST_SEQ: u64 = 1;
+/// How long the first file waits for its saved position. The lookup started
+/// earlier, so it is normally there already; a slow disk or network share
+/// answers later, through the event loop.
+const FIRST_LOOKUP_WAIT: Duration = Duration::from_millis(20);
+/// Far outside any screen: agent runs never show (AGENTS.md).
+#[cfg(any(windows, target_os = "macos"))]
+const OFFSCREEN: PhysicalPosition<i32> = PhysicalPosition::new(-20000, -20000);
 
 const MEDIA_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "ogv", "3gp", "mp3",
@@ -34,9 +51,62 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 enum UserEvent {
     MpvWakeup,
     StoreLoaded(Settings),
-    OpenReady { seq: u64, path: String, key: Option<String>, resume_pos: Option<f64> },
+    FontsLoaded(Box<Fonts>),
+    VideoOutput(Result<Started, String>),
+    OpenReady(Prepared),
+    #[cfg(target_os = "linux")]
+    FilePicked(String),
+    #[cfg(target_os = "macos")]
+    OpenedFromFinder,
+    #[cfg(any(windows, target_os = "macos"))]
     UpdateChecked(Result<update::Outcome, String>),
+    #[cfg(any(windows, target_os = "macos"))]
     UpdateStarted(Result<(), String>),
+}
+
+/// Takes events from workers, also before the event loop exists: starting the
+/// window system is slow, and nothing else should wait for it.
+#[derive(Clone)]
+struct Outbox(Arc<Mutex<Route>>);
+
+enum Route {
+    Queue(Vec<UserEvent>),
+    Loop(EventLoopProxy<UserEvent>),
+}
+
+impl Outbox {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Route::Queue(Vec::new()))))
+    }
+
+    fn send(&self, event: UserEvent) {
+        match &mut *self.0.lock().unwrap_or_else(|p| p.into_inner()) {
+            Route::Queue(events) => events.push(event),
+            Route::Loop(proxy) => {
+                let _ = proxy.send_event(event);
+            }
+        }
+    }
+
+    /// Delivers what is queued and everything after it to the event loop.
+    fn connect(&self, proxy: EventLoopProxy<UserEvent>) {
+        let mut route = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Route::Queue(events) = &mut *route {
+            for event in events.drain(..) {
+                let _ = proxy.send_event(event);
+            }
+        }
+        *route = Route::Loop(proxy);
+    }
+}
+
+/// What the storage worker knows about a file that is about to open.
+#[derive(Clone)]
+struct Prepared {
+    seq: u64,
+    path: String,
+    key: Option<String>,
+    resume_pos: Option<f64>,
 }
 
 // Observed property ids.
@@ -54,9 +124,20 @@ const P_VIDEO_IMAGE: u64 = 11;
 const P_VIDEO_ALBUMART: u64 = 12;
 
 enum StoreCmd {
-    PrepareOpen { seq: u64, path: String },
-    SavePosition { key: String, position: f64 },
-    ClearPosition { key: String },
+    /// Answers with an event, and first on `early` if somebody waits there.
+    PrepareOpen {
+        seq: u64,
+        path: String,
+        early: Option<mpsc::Sender<Prepared>>,
+    },
+    PruneShaderCache(PathBuf),
+    SavePosition {
+        key: String,
+        position: f64,
+    },
+    ClearPosition {
+        key: String,
+    },
     SaveSettings(Settings),
     Shutdown,
 }
@@ -68,7 +149,7 @@ struct StoreWorker {
 }
 
 impl StoreWorker {
-    fn spawn(proxy: EventLoopProxy<UserEvent>) -> Option<Self> {
+    fn spawn(outbox: Outbox) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
         let settings_path = storage::settings_path();
         let positions_path = storage::positions_path();
@@ -76,17 +157,26 @@ impl StoreWorker {
             let result = catch_unwind(AssertUnwindSafe(move || {
                 let mut settings = settings_path.as_deref().map(Settings::load).unwrap_or_default();
                 let mut positions = positions_path.map(PositionDisk::load);
-                let _ = proxy.send_event(UserEvent::StoreLoaded(settings));
+                outbox.send(UserEvent::StoreLoaded(settings));
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
-                        StoreCmd::PrepareOpen { seq, path } => {
+                        StoreCmd::PrepareOpen { seq, path, early } => {
                             let key = storage::normalize_key(&path);
                             let resume_pos = if settings.resume_playback {
                                 key.as_deref().and_then(|k| positions.as_mut().and_then(|d| d.get(k)))
                             } else {
                                 None
                             };
-                            let _ = proxy.send_event(UserEvent::OpenReady { seq, path, key, resume_pos });
+                            let prepared = Prepared { seq, path, key, resume_pos };
+                            if let Some(early) = early {
+                                let _ = early.send(prepared.clone());
+                            }
+                            outbox.send(UserEvent::OpenReady(prepared));
+                        }
+                        StoreCmd::PruneShaderCache(dir) => {
+                            if let Err(e) = storage::prune_files(&dir, storage::MAX_SHADER_FILES) {
+                                eprintln!("nitrate: could not trim the shader cache: {e}");
+                            }
                         }
                         StoreCmd::SavePosition { key, position } => {
                             if let Some(disk) = positions.as_mut()
@@ -127,8 +217,12 @@ impl StoreWorker {
         }
     }
 
-    fn prepare_open(&self, seq: u64, path: String) -> Result<(), String> {
-        self.tx.send(StoreCmd::PrepareOpen { seq, path }).map_err(|_| "storage worker stopped".into())
+    fn prepare_open(&self, seq: u64, path: String, early: Option<mpsc::Sender<Prepared>>) -> Result<(), String> {
+        self.tx.send(StoreCmd::PrepareOpen { seq, path, early }).map_err(|_| "storage worker stopped".into())
+    }
+
+    fn prune_shader_cache(&self, dir: PathBuf) {
+        let _ = self.tx.send(StoreCmd::PruneShaderCache(dir));
     }
 
     fn save_position(&self, key: String, position: f64) {
@@ -163,7 +257,7 @@ struct CurrentFile {
 struct App {
     options: Options,
     mpv: Mpv,
-    window: Option<Arc<Window>>,
+    window: Option<Window>,
     presenter: Option<Presenter>,
     started: Option<Started>,
     state: State,
@@ -173,11 +267,12 @@ struct App {
     pending_click: Option<Instant>,
     modifiers: ModifiersState,
     hwdec: String,
-    launched: Instant,
-    first_frame: Option<Duration>,
+    marks: Marks,
+    shader_cache: Option<PathBuf>,
     smoke_until: Option<Instant>,
     finished: bool,
-    proxy: EventLoopProxy<UserEvent>,
+    outbox: Outbox,
+    #[cfg(any(windows, target_os = "macos"))]
     update: Option<nitrate_update::Candidate>,
     store: Option<StoreWorker>,
     saved_settings: Settings,
@@ -185,6 +280,8 @@ struct App {
     initial_start: Option<f64>,
     pending_start: Option<f64>,
     open_seq: u64,
+    /// The last `open_seq` that was sent to mpv.
+    loaded_seq: u64,
     current_file: Option<CurrentFile>,
     tracks: Tracks,
     wake: WakeController,
@@ -193,12 +290,49 @@ struct App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.shutdown_store();
+        self.shut_down();
     }
 }
 
-pub fn run(options: Options) -> Result<(), String> {
-    let lib = Arc::new(Libmpv::load().map_err(|e| e.to_string())?);
+/// Launch to each startup step, for smoke runs.
+struct Marks {
+    launched: Instant,
+    core: Option<Duration>,
+    load_sent: Option<Duration>,
+    window: Option<Duration>,
+    output: Option<Duration>,
+    file_loaded: Option<Duration>,
+    playing: Option<Duration>,
+}
+
+impl Marks {
+    fn new(launched: Instant) -> Self {
+        Self { launched, core: None, load_sent: None, window: None, output: None, file_loaded: None, playing: None }
+    }
+
+    /// Records the first time a step is reached.
+    fn set(&mut self, step: fn(&mut Self) -> &mut Option<Duration>) {
+        let now = self.launched.elapsed();
+        step(self).get_or_insert(now);
+    }
+}
+
+fn millis(d: Option<Duration>) -> String {
+    d.map_or_else(|| "none".into(), |d| d.as_millis().to_string())
+}
+
+/// Loads libmpv and starts the player core.
+fn start_core(options: &Options, shader_cache: Option<&str>) -> Result<Mpv, String> {
+    let lib = Arc::new(Libmpv::load().map_err(|e| {
+        let hint = if cfg!(target_os = "macos") {
+            "\n\nInstall it with: brew install mpv"
+        } else if cfg!(target_os = "linux") {
+            "\n\nInstall your distribution's libmpv package (libmpv2, mpv-libs or mpv)."
+        } else {
+            ""
+        };
+        format!("{e}{hint}")
+    })?);
     let mpv = Mpv::create(lib).map_err(|e| e.to_string())?;
     let opts: &[(&str, &str)] = &[
         ("vo", "libmpv"),
@@ -216,7 +350,18 @@ pub fn run(options: Options) -> Result<(), String> {
         ("audio-client-name", "Nitrate"),
     ];
     for (k, v) in opts {
-        mpv.set_option(k, v).map_err(|e| format!("mpv option {k}={v}: {e}"))?;
+        match mpv.set_option(k, v) {
+            // Builds without scripting have no `osc` or `ytdl` to turn off.
+            Err(e) if *v == "no" && e.is_unknown_option() => {}
+            r => r.map_err(|e| format!("mpv option {k}={v}: {e}"))?,
+        }
+    }
+    // Without a config folder mpv has no shader cache and compiles its shaders
+    // again on every launch, which delays the first frame.
+    if let Some(dir) = shader_cache
+        && let Err(e) = mpv.set_option("gpu-shader-cache-dir", dir)
+    {
+        eprintln!("nitrate: no shader cache: {e}");
     }
     if options.mute {
         mpv.set_option("mute", "yes").map_err(|e| e.to_string())?;
@@ -248,61 +393,343 @@ pub fn run(options: Options) -> Result<(), String> {
             eprintln!("nitrate: not observing {name}: {error}");
         }
     }
-
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
-    let proxy: EventLoopProxy<UserEvent> = event_loop.create_proxy();
-    let wake = proxy.clone();
-    mpv.set_wakeup_callback(move || {
-        let _ = wake.send_event(UserEvent::MpvWakeup);
-    });
-
-    // Smoke/snapshot runs stay isolated from user data unless explicitly pointed
-    // at a data directory via NITRATE_DATA_DIR.
-    let use_store = options.smoke.is_none() || std::env::var_os("NITRATE_DATA_DIR").is_some();
-    let store = if use_store { StoreWorker::spawn(proxy.clone()) } else { None };
-
-    let remote = is_remote_session();
-    let smoke_until = options.smoke.map(|s| Instant::now() + Duration::from_secs_f64(s));
-    let no_resume_override = options.no_resume;
-    let initial_start = options.start;
-    let start_paused = options.pause;
-    let mut app = App {
-        options,
-        mpv,
-        window: None,
-        presenter: None,
-        started: None,
-        state: State { remote, paused: start_paused, resume_playback: !no_resume_override, ..State::default() },
-        fonts: Fonts::system(),
-        last_view: None,
-        last_activity: Instant::now(),
-        pending_click: None,
-        modifiers: ModifiersState::empty(),
-        hwdec: String::new(),
-        launched: Instant::now(),
-        first_frame: None,
-        smoke_until,
-        finished: false,
-        proxy,
-        update: None,
-        store,
-        saved_settings: Settings::default(),
-        no_resume_override,
-        initial_start,
-        pending_start: None,
-        open_seq: 0,
-        current_file: None,
-        tracks: Tracks::default(),
-        wake: WakeController::spawn(),
-        display_awake: false,
-    };
-    event_loop.run_app(&mut app).map_err(|e| e.to_string())
+    Ok(mpv)
 }
 
+fn build_event_loop(offscreen: bool) -> Result<EventLoop<UserEvent>, String> {
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    #[cfg(target_os = "macos")]
+    if offscreen {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        // No Dock icon, and the active app keeps the focus.
+        builder.with_activation_policy(ActivationPolicy::Accessory).with_activate_ignoring_other_apps(false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = offscreen;
+    builder.build().map_err(|e| e.to_string())
+}
+
+fn load_fonts(outbox: Outbox) {
+    let worker = std::thread::Builder::new().name("nitrate-fonts".into()).spawn(move || {
+        // Without fonts the controls still work, just without text.
+        let fonts = catch_unwind(Fonts::system).unwrap_or_else(|_| Fonts::none());
+        outbox.send(UserEvent::FontsLoaded(Box::new(fonts)));
+    });
+    if let Err(e) = worker {
+        eprintln!("nitrate: could not load fonts: {e}");
+    }
+}
+
+/// The player core, and the file it is opening already.
+struct Core {
+    mpv: Mpv,
+    /// The first file as sent to mpv, with its start position.
+    opened: Option<(Prepared, Option<f64>)>,
+    marks: Marks,
+}
+
+/// What the core worker needs to open the first file by itself.
+struct FirstFile {
+    file: Prepared,
+    /// Delivers the storage worker's answer; `None` without storage.
+    lookup: Option<mpsc::Receiver<Prepared>>,
+}
+
+/// Starts the player core, hands it to the render thread and opens the first
+/// file. Runs on a worker.
+fn boot_core(
+    options: &Options,
+    shader_cache: Option<PathBuf>,
+    first: Option<FirstFile>,
+    render: Option<MpvSlot>,
+    outbox: Outbox,
+    mut marks: Marks,
+) -> Result<Core, String> {
+    let mpv = start_core(options, shader_cache.as_deref().and_then(|p| p.to_str()))?;
+    marks.set(|m| &mut m.core);
+    mpv.set_wakeup_callback(move || outbox.send(UserEvent::MpvWakeup));
+    if let Some(render) = render {
+        // mpv may open the file at once, but must not create its video output
+        // before the render thread has set up the render context.
+        let gate = mpv.hold_loading().map_err(|e| e.to_string())?;
+        render.set(mpv.clone(), gate);
+    }
+    let mut opened = None;
+    if let Some(FirstFile { file, lookup }) = first {
+        // After a timeout the same answer arrives as an event.
+        let file = match lookup {
+            Some(rx) => rx.recv_timeout(FIRST_LOOKUP_WAIT).ok(),
+            None => Some(file),
+        };
+        if let Some(file) = file {
+            let start = options.start.or(file.resume_pos.filter(|_| !options.no_resume));
+            send_loadfile(&mpv, &file.path, start);
+            marks.set(|m| &mut m.load_sent);
+            opened = Some((file, start));
+        }
+    }
+    Ok(Core { mpv, opened, marks })
+}
+
+fn send_command(mpv: &Mpv, args: &[&str]) {
+    if let Err(e) = mpv.command(args) {
+        eprintln!("nitrate: mpv {args:?}: {e}");
+    }
+}
+
+fn send_loadfile(mpv: &Mpv, path: &str, start: Option<f64>) {
+    match start {
+        Some(secs) => send_command(mpv, &["set", "start", &format!("{secs:.3}")]),
+        None => send_command(mpv, &["set", "start", "none"]),
+    }
+    send_command(mpv, &["loadfile", path, "replace"]);
+}
+
+/// Everything that is under way before the window system calls back.
+struct Boot {
+    options: Options,
+    outbox: Outbox,
+    presenter: Result<Presenter, String>,
+    store: Option<StoreWorker>,
+    shader_cache: Option<PathBuf>,
+    core: JoinHandle<Result<Core, String>>,
+    smoke_until: Option<Instant>,
+}
+
+impl Boot {
+    fn start(options: Options, launched: Instant) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        crate::warmup::start();
+        let outbox = Outbox::new();
+        load_fonts(outbox.clone());
+        // Smoke/snapshot runs stay isolated from user data unless explicitly
+        // pointed at a data directory via NITRATE_DATA_DIR.
+        let use_store = options.smoke.is_none() || std::env::var_os("NITRATE_DATA_DIR").is_some();
+        let store = if use_store { StoreWorker::spawn(outbox.clone()) } else { None };
+        let shader_cache = if use_store { storage::shader_cache_dir() } else { None };
+        let first = options.file.clone().map(|path| {
+            let (tx, rx) = mpsc::channel();
+            let asked = store.as_ref().is_some_and(|s| s.prepare_open(FIRST_SEQ, path.clone(), Some(tx)).is_ok());
+            FirstFile {
+                file: Prepared { seq: FIRST_SEQ, path, key: None, resume_pos: None },
+                lookup: asked.then_some(rx),
+            }
+        });
+        let output = outbox.clone();
+        let presenter = Presenter::start(launched, move |r| output.send(UserEvent::VideoOutput(r)));
+        let core = {
+            let (options, shader_cache, outbox) = (options.clone(), shader_cache.clone(), outbox.clone());
+            let render = presenter.as_ref().ok().map(Presenter::mpv_slot);
+            let marks = Marks::new(launched);
+            std::thread::Builder::new()
+                .name("nitrate-core".into())
+                .spawn(move || boot_core(&options, shader_cache, first, render, outbox, marks))
+                .map_err(|e| e.to_string())?
+        };
+        let smoke_until = options.smoke.map(|s| Instant::now() + Duration::from_secs_f64(s));
+        Ok(Self { options, outbox, presenter, store, shader_cache, core, smoke_until })
+    }
+
+    /// Waits for the core, which has been starting all along.
+    fn finish(self) -> Result<App, String> {
+        let Core { mpv, opened, marks } =
+            self.core.join().unwrap_or_else(|_| Err("the player core crashed while starting".into()))?;
+        let (presenter, message) = match self.presenter {
+            Ok(presenter) => (Some(presenter), None),
+            Err(e) => (None, Some(video_output_failed(&e))),
+        };
+        let options = self.options;
+        let has_first = options.file.is_some();
+        let mut app = App {
+            initial_start: options.start.filter(|_| !has_first),
+            pending_start: options.start.filter(|_| has_first),
+            no_resume_override: options.no_resume,
+            state: State {
+                remote: is_remote_session(),
+                paused: options.pause,
+                opening: has_first,
+                resume_playback: !options.no_resume,
+                message,
+                ..State::default()
+            },
+            options,
+            mpv,
+            window: None,
+            presenter,
+            started: None,
+            fonts: Fonts::none(),
+            last_view: None,
+            last_activity: Instant::now(),
+            pending_click: None,
+            modifiers: ModifiersState::empty(),
+            hwdec: String::new(),
+            marks,
+            shader_cache: self.shader_cache,
+            smoke_until: self.smoke_until,
+            finished: false,
+            outbox: self.outbox,
+            #[cfg(any(windows, target_os = "macos"))]
+            update: None,
+            store: self.store,
+            saved_settings: Settings::default(),
+            open_seq: if has_first { FIRST_SEQ } else { 0 },
+            loaded_seq: 0,
+            current_file: None,
+            tracks: Tracks::default(),
+            wake: WakeController::spawn(),
+            display_awake: false,
+        };
+        if let Some((file, start)) = opened {
+            app.pending_start = None;
+            app.loaded_seq = file.seq;
+            app.file_sent(file.key, start);
+        }
+        Ok(app)
+    }
+}
+
+/// The event loop's handler: boots first, then forwards to the [`App`].
+struct Shell {
+    boot: Option<Boot>,
+    app: Option<App>,
+    error: Option<String>,
+}
+
+impl Shell {
+    fn finish_boot(&mut self) {
+        if let Some(boot) = self.boot.take() {
+            match boot.finish() {
+                Ok(app) => self.app = Some(app),
+                Err(e) => self.error = Some(e),
+            }
+        }
+    }
+
+    /// The window comes first; the core is usually ready by then.
+    fn start(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        // Finder's file, if there is one, before anything that takes time.
+        #[cfg(target_os = "macos")]
+        if let Some(file) = crate::open_files::take() {
+            self.finish_boot();
+            if let Some(app) = &mut self.app {
+                app.open_first(&file);
+            }
+        }
+        let (presenter, offscreen) = match (&mut self.boot, &mut self.app) {
+            (Some(boot), _) => (boot.presenter.as_mut().ok(), boot.smoke_until.is_some()),
+            (None, Some(app)) => (app.presenter.as_mut(), app.smoke_until.is_some()),
+            (None, None) => return Ok(()), // the core failed; `error` says why
+        };
+        let attrs = window_attributes(offscreen);
+        let window = match presenter {
+            Some(presenter) => presenter.create_window(event_loop, attrs)?,
+            None => event_loop.create_window(attrs).map_err(|e| e.to_string())?,
+        };
+        self.finish_boot();
+        if let Some(app) = &mut self.app {
+            app.window_created(window);
+        }
+        Ok(())
+    }
+}
+
+impl ApplicationHandler<UserEvent> for Shell {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.app.is_none()
+            && let Err(e) = self.start(event_loop)
+        {
+            self.error = Some(e);
+        }
+        if self.error.is_some() {
+            event_loop.exit();
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        if let Some(app) = &mut self.app {
+            app.user_event(event_loop, event);
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(app) = &mut self.app {
+            app.window_event(event_loop, id, event);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(app) = &mut self.app {
+            app.about_to_wait(event_loop);
+        }
+    }
+
+    /// Also the way out when macOS ends the app (Cmd+Q), where `run_app` does
+    /// not return.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(app) = &mut self.app {
+            app.shut_down();
+        }
+    }
+}
+
+/// Runs the player. `launched` is when the process entered `main`.
+pub fn run(options: Options, launched: Instant) -> Result<(), String> {
+    let offscreen = options.smoke.is_some();
+    let boot = Boot::start(options, launched)?;
+    let event_loop = build_event_loop(offscreen)?;
+    #[cfg(target_os = "macos")]
+    {
+        let outbox = boot.outbox.clone();
+        if let Err(e) = crate::open_files::listen(move || outbox.send(UserEvent::OpenedFromFinder)) {
+            eprintln!("nitrate: files opened from Finder are ignored: {e}");
+        }
+    }
+    boot.outbox.connect(event_loop.create_proxy());
+    let mut shell = Shell { boot: Some(boot), app: None, error: None };
+    event_loop.run_app(&mut shell).map_err(|e| e.to_string())?;
+    shell.error.take().map_or(Ok(()), Err)
+}
+
+fn video_output_failed(error: &str) -> String {
+    format!("Video output failed: {error}")
+}
+
+/// Whether this session's picture travels over a network.
+#[cfg(windows)]
 fn is_remote_session() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
     // SAFETY: plain query.
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+/// Whether this session's picture travels over a network. macOS screen
+/// sharing mirrors the local session and cannot be told apart from it.
+#[cfg(not(windows))]
+fn is_remote_session() -> bool {
+    cfg!(target_os = "linux") && ["XRDP_SESSION", "VNCDESKTOP"].iter().any(|name| std::env::var_os(name).is_some())
+}
+
+/// The platform's extras for the player window.
+fn window_attributes(offscreen: bool) -> WindowAttributes {
+    let attrs = Window::default_attributes()
+        .with_title("Nitrate")
+        .with_inner_size(LogicalSize::new(1280.0, 720.0))
+        .with_min_inner_size(LogicalSize::new(480.0, 270.0));
+    #[cfg(windows)]
+    let attrs = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        let icon = winit::window::Icon::from_rgba(nitrate_ui::mark_rgba(64), 64, 64).ok();
+        let attrs = attrs.with_window_icon(icon.clone()).with_taskbar_icon(icon);
+        if offscreen { attrs.with_position(OFFSCREEN).with_skip_taskbar(true).with_active(false) } else { attrs }
+    };
+    // macOS moves a window with a title bar back onto the screen.
+    #[cfg(target_os = "macos")]
+    let attrs =
+        if offscreen { attrs.with_position(OFFSCREEN).with_decorations(false).with_active(false) } else { attrs };
+    // Never mapped: the presenter draws into a texture instead.
+    #[cfg(target_os = "linux")]
+    let attrs = attrs.with_visible(!offscreen);
+    attrs
 }
 
 impl App {
@@ -313,18 +740,33 @@ impl App {
     }
 
     fn command(&self, args: &[&str]) {
-        if let Err(e) = self.mpv.command(args) {
-            eprintln!("nitrate: mpv {args:?}: {e}");
-        }
+        send_command(&self.mpv, args);
     }
 
     fn open(&mut self, path: &str) {
+        self.request_open(path, None);
+    }
+
+    /// Opens a file while the app is still starting: there is no window to
+    /// keep responsive yet, so it may wait briefly for the saved position.
+    #[cfg(target_os = "macos")]
+    fn open_first(&mut self, path: &str) {
+        let (tx, rx) = mpsc::channel();
+        self.request_open(path, Some(tx));
+        // After a timeout the same answer arrives as an event.
+        if let Ok(prepared) = rx.recv_timeout(FIRST_LOOKUP_WAIT) {
+            self.open_prepared(prepared);
+        }
+    }
+
+    fn request_open(&mut self, path: &str, early: Option<mpsc::Sender<Prepared>>) {
         self.flush_current_position(true);
         self.state.message = None;
+        self.state.opening = true;
         self.open_seq = self.open_seq.wrapping_add(1);
         self.pending_start = self.initial_start.take();
         if let Some(store) = &self.store
-            && store.prepare_open(self.open_seq, path.to_owned()).is_ok()
+            && store.prepare_open(self.open_seq, path.to_owned(), early).is_ok()
         {
             return;
         }
@@ -332,7 +774,25 @@ impl App {
         self.start_loadfile(path, None, start);
     }
 
+    /// Opens a file the storage worker has looked up, once per request.
+    fn open_prepared(&mut self, prepared: Prepared) {
+        if prepared.seq != self.open_seq || prepared.seq == self.loaded_seq {
+            return;
+        }
+        self.loaded_seq = prepared.seq;
+        let explicit = self.pending_start.take();
+        let start = explicit.or(prepared.resume_pos.filter(|_| self.state.resume_playback));
+        self.start_loadfile(&prepared.path, prepared.key, start);
+    }
+
     fn start_loadfile(&mut self, path: &str, key: Option<String>, start: Option<f64>) {
+        send_loadfile(&self.mpv, path, start);
+        self.marks.set(|m| &mut m.load_sent);
+        self.file_sent(key, start);
+    }
+
+    /// Tracks a file that mpv was just told to load.
+    fn file_sent(&mut self, key: Option<String>, start: Option<f64>) {
         self.state.message = None;
         self.state.position = start.unwrap_or(0.0);
         self.state.duration = 0.0;
@@ -344,11 +804,6 @@ impl App {
             last_saved_pos: start,
             last_saved_at: Instant::now(),
         });
-        match start {
-            Some(secs) => self.command(&["set", "start", &format!("{secs:.3}")]),
-            None => self.command(&["set", "start", "none"]),
-        }
-        self.command(&["loadfile", path, "replace"]);
         self.sync_display_wake();
     }
 
@@ -417,22 +872,43 @@ impl App {
         }
     }
 
+    /// Saves the state and stops the render thread while its window exists.
+    fn shut_down(&mut self) {
+        self.shutdown_store();
+        self.presenter = None;
+    }
+
+    /// The system's own modal dialog; it keeps the window alive meanwhile.
+    #[cfg(not(target_os = "linux"))]
     fn open_dialog(&mut self) {
-        let picked =
-            rfd::FileDialog::new().add_filter("Media", MEDIA_EXTENSIONS).add_filter("All files", &["*"]).pick_file();
-        if let Some(path) = picked {
-            self.open(&path.to_string_lossy());
+        if let Some(path) = pick_file() {
+            self.open(&path);
+        }
+    }
+
+    /// The desktop portal answers over D-Bus, so a worker waits for it.
+    #[cfg(target_os = "linux")]
+    fn open_dialog(&mut self) {
+        let outbox = self.outbox.clone();
+        let worker = std::thread::Builder::new().name("nitrate-open".into()).spawn(move || {
+            if let Ok(Some(path)) = catch_unwind(pick_file) {
+                outbox.send(UserEvent::FilePicked(path));
+            }
+        });
+        if let Err(e) = worker {
+            eprintln!("nitrate: no file dialog: {e}");
         }
     }
 
     /// Ctrl+Shift+U: downloads and verifies the update on a worker, then
     /// starts the setup and closes. Only ever on this explicit request.
+    #[cfg(any(windows, target_os = "macos"))]
     fn install_update(&mut self) {
         let Some(c) = self.update.clone() else { return };
         self.state.notice = Some(format!("Downloading Nitrate {}…", c.version));
-        let proxy = self.proxy.clone();
+        let outbox = self.outbox.clone();
         update::spawn_install(c, move |r| {
-            let _ = proxy.send_event(UserEvent::UpdateStarted(r));
+            outbox.send(UserEvent::UpdateStarted(r));
         });
     }
 
@@ -472,15 +948,21 @@ impl App {
                     event_loop.exit();
                 }
                 Event::FileLoaded => {
+                    self.marks.set(|m| &mut m.file_loaded);
                     self.state.has_file = true;
+                    self.state.opening = false;
                     self.state.message = None;
                     if let Some(cur) = &mut self.current_file {
                         cur.loaded = true;
                     }
                     self.activity();
                 }
-                Event::PlaybackRestart if self.first_frame.is_none() && self.state.has_file => {
-                    self.first_frame = Some(self.launched.elapsed());
+                Event::PlaybackRestart if self.marks.playing.is_none() && self.state.has_file => {
+                    self.marks.set(|m| &mut m.playing);
+                    // Startup is over; now there is time to tidy up.
+                    if let (Some(store), Some(dir)) = (&self.store, self.shader_cache.clone()) {
+                        store.prune_shader_cache(dir);
+                    }
                 }
                 Event::EndFile { reason: EndReason::Eof, .. } => {
                     if let Some(cur) = &mut self.current_file
@@ -492,6 +974,7 @@ impl App {
                 }
                 Event::EndFile { reason: EndReason::Error, error } => {
                     self.current_file = None;
+                    self.state.opening = false;
                     let why = error.map(|e| e.message).unwrap_or_else(|| "unknown error".into());
                     self.state.message = Some(format!("Can't play this file: {why}"));
                 }
@@ -618,69 +1101,44 @@ impl App {
             "smoke: adapter={adapter} software={software} remote={} hwdec={} first_frame_ms={} video_frames={frames} presents={presents} dropped={drops} delayed={delayed} awake={}",
             self.state.remote,
             if self.hwdec.is_empty() { "no" } else { &self.hwdec },
-            self.first_frame.map(|d| d.as_millis().to_string()).unwrap_or_else(|| "none".into()),
+            millis(self.presenter.as_ref().and_then(|p| p.stats.first_video())),
             self.display_awake,
+        );
+        let m = &self.marks;
+        println!(
+            "startup_ms: core={} load_sent={} window={} output={} first_present={} file_loaded={} playing={}",
+            millis(m.core),
+            millis(m.load_sent),
+            millis(m.window),
+            millis(m.output),
+            millis(self.presenter.as_ref().and_then(|p| p.stats.first_present())),
+            millis(m.file_loaded),
+            millis(m.playing),
         );
         self.shutdown_store();
         event_loop.exit();
     }
 }
 
-impl ApplicationHandler<UserEvent> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-        use winit::platform::windows::WindowAttributesExtWindows;
-        let icon = Icon::from_rgba(nitrate_ui::mark_rgba(64), 64, 64).ok();
-        let mut attrs = Window::default_attributes()
-            .with_title("Nitrate")
-            .with_inner_size(LogicalSize::new(1280.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 270.0))
-            .with_window_icon(icon.clone())
-            .with_taskbar_icon(icon);
-        if self.smoke_until.is_some() {
-            // Agent runs never show on the owner's screen (AGENTS.md).
-            attrs =
-                attrs.with_position(PhysicalPosition::new(-20000, -20000)).with_skip_taskbar(true).with_active(false);
-        }
-        let window = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(e) => {
-                eprintln!("nitrate: cannot create the window: {e}");
-                event_loop.exit();
-                return;
-            }
-        };
-        let hwnd = match window.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-            _ => {
-                eprintln!("nitrate: no Win32 window handle");
-                event_loop.exit();
-                return;
-            }
-        };
-        let size = window.inner_size();
-        match Presenter::start(hwnd, (size.width, size.height), self.mpv.clone()) {
-            Ok((presenter, started)) => {
-                self.presenter = Some(presenter);
-                self.started = Some(started);
-            }
-            Err(e) => self.state.message = Some(format!("Video output failed: {e}")),
-        }
+fn pick_file() -> Option<String> {
+    let dialog = rfd::FileDialog::new().add_filter("Media", MEDIA_EXTENSIONS).add_filter("All files", &["*"]);
+    dialog.pick_file().map(|path| path.to_string_lossy().into_owned())
+}
+
+impl App {
+    fn window_created(&mut self, window: Window) {
         self.window = Some(window);
-        if let Some(file) = self.options.file.clone() {
-            self.open(&file);
-        }
+        self.marks.set(|m| &mut m.window);
+        #[cfg(any(windows, target_os = "macos"))]
         if self.smoke_until.is_none() {
-            let proxy = self.proxy.clone();
+            let outbox = self.outbox.clone();
             let policy = update::Policy {
                 enabled: std::env::var_os("NITRATE_NO_UPDATE").is_none(),
                 channel: std::env::var("NITRATE_UPDATE_CHANNEL").ok(),
                 force: false,
             };
             update::spawn_check(policy, move |r| {
-                let _ = proxy.send_event(UserEvent::UpdateChecked(r));
+                outbox.send(UserEvent::UpdateChecked(r));
             });
         }
         self.refresh();
@@ -695,14 +1153,28 @@ impl ApplicationHandler<UserEvent> for App {
                     self.state.resume_playback = settings.resume_playback;
                 }
             }
-            UserEvent::OpenReady { seq, path, key, resume_pos } => {
-                if seq != self.open_seq {
-                    return;
-                }
-                let explicit = self.pending_start.take();
-                let start = explicit.or(resume_pos.filter(|_| self.state.resume_playback));
-                self.start_loadfile(&path, key, start);
+            UserEvent::FontsLoaded(fonts) => {
+                self.fonts = *fonts;
+                self.last_view = None; // repaint with text
             }
+            UserEvent::VideoOutput(Ok(started)) => {
+                self.marks.set(|m| &mut m.output);
+                self.started = Some(started);
+            }
+            UserEvent::VideoOutput(Err(e)) => {
+                self.presenter = None;
+                self.state.message = Some(video_output_failed(&e));
+            }
+            UserEvent::OpenReady(prepared) => self.open_prepared(prepared),
+            #[cfg(target_os = "linux")]
+            UserEvent::FilePicked(path) => self.open(&path),
+            #[cfg(target_os = "macos")]
+            UserEvent::OpenedFromFinder => {
+                if let Some(path) = crate::open_files::take() {
+                    self.open(&path);
+                }
+            }
+            #[cfg(any(windows, target_os = "macos"))]
             UserEvent::UpdateChecked(result) => match result {
                 Ok(update::Outcome::Found(c)) => {
                     self.state.notice = Some(update::notice(&c.version));
@@ -712,6 +1184,7 @@ impl ApplicationHandler<UserEvent> for App {
                 Ok(_) => {}
                 Err(e) => eprintln!("nitrate: update check failed: {e}"),
             },
+            #[cfg(any(windows, target_os = "macos"))]
             UserEvent::UpdateStarted(result) => match result {
                 // The setup waits for Nitrate to close, installs and starts it again.
                 Ok(()) => {
@@ -806,7 +1279,9 @@ impl ApplicationHandler<UserEvent> for App {
                     Some(Target::ResumeToggle) => self.toggle_resume_playback(),
                     Some(Target::Fullscreen) => self.toggle_fullscreen(),
                     None => {
-                        if !self.state.has_file {
+                        if self.state.opening {
+                            // The file is on its way; a click has nothing to act on yet.
+                        } else if !self.state.has_file {
                             self.open_dialog();
                         } else if self.pending_click.take().is_some_and(|t| t.elapsed() < DOUBLE_CLICK) {
                             self.toggle_fullscreen();
@@ -834,7 +1309,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::DroppedFile(path) => self.open(&path.to_string_lossy()),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.activity();
-                let ctrl = self.modifiers.control_key();
+                let ctrl = self.modifiers.control_key() || (cfg!(target_os = "macos") && self.modifiers.super_key());
                 let shift = self.modifiers.shift_key();
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Space) => self.command(&["cycle", "pause"]),
@@ -852,6 +1327,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Character(c) => match (c.to_ascii_lowercase().as_str(), ctrl) {
                         ("o", true) => self.open_dialog(),
                         (",", true) => self.state.settings_open = !self.state.settings_open,
+                        #[cfg(any(windows, target_os = "macos"))]
                         ("u", true) if shift => self.install_update(),
                         ("f", false) => self.toggle_fullscreen(),
                         ("m", false) => self.command(&["cycle", "mute"]),
@@ -894,5 +1370,33 @@ impl ApplicationHandler<UserEvent> for App {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_outbox_keeps_events_until_there_is_an_event_loop() {
+        let outbox = Outbox::new();
+        let worker = outbox.clone();
+        worker.send(UserEvent::MpvWakeup);
+        worker.send(UserEvent::VideoOutput(Err("no device".into())));
+        let route = outbox.0.lock().unwrap();
+        let Route::Queue(events) = &*route else { panic!("no event loop is connected") };
+        assert!(matches!(events[..], [UserEvent::MpvWakeup, UserEvent::VideoOutput(Err(_))]), "in order");
+    }
+
+    #[test]
+    fn a_startup_mark_keeps_the_first_time() {
+        let mut marks = Marks::new(Instant::now());
+        marks.set(|m| &mut m.core);
+        let first = marks.core;
+        assert!(first.is_some());
+        std::thread::sleep(Duration::from_millis(2));
+        marks.set(|m| &mut m.core);
+        assert_eq!(marks.core, first);
+        assert_eq!(millis(None), "none");
     }
 }

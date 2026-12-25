@@ -16,6 +16,13 @@ pub struct Error {
     pub message: String,
 }
 
+impl Error {
+    /// This libmpv build has no option of that name.
+    pub fn is_unknown_option(&self) -> bool {
+        self.code == ffi::ERROR_OPTION_NOT_FOUND
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ({})", self.message, self.code)
@@ -112,6 +119,32 @@ pub struct Mpv {
     pub(crate) inner: Arc<Inner>,
 }
 
+/// Holds file loading just before decoders and the video output are created.
+///
+/// mpv opens and probes a file without a video output, but `vo=libmpv` fails
+/// if its render context does not exist when playback starts. With a gate,
+/// `loadfile` can be sent first: mpv does the file work while the graphics
+/// device is still starting, and waits only at the point that needs it.
+///
+/// Dropping the gate lets loading continue and removes the hook, so later
+/// files never pass through it.
+pub struct LoadGate {
+    inner: Arc<Inner>,
+    client: *mut ffi::Handle,
+}
+
+// SAFETY: as for `Inner`: libmpv client handles may be used from any thread.
+unsafe impl Send for LoadGate {}
+
+impl Drop for LoadGate {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and destroyed once. Destroying a client
+        // continues the hook it was handling and removes it (client.h,
+        // mpv_hook_add). It is the only hook, so no order can get mixed up.
+        unsafe { (self.inner.lib.api.destroy)(self.client) }
+    }
+}
+
 fn cstring(s: &str) -> CString {
     // Interior NULs cannot be passed to C; they are cut off rather than failing.
     CString::new(s.split('\0').next().unwrap_or_default()).unwrap_or_default()
@@ -173,6 +206,20 @@ impl Mpv {
     pub fn initialize(&self) -> Result<(), Error> {
         // SAFETY: valid handle.
         check(&self.inner.lib, unsafe { (self.api().initialize)(self.inner.handle) })
+    }
+
+    /// Holds every file loaded from now on until the returned gate is dropped.
+    /// Call it after `initialize` and before the first `loadfile`.
+    pub fn hold_loading(&self) -> Result<LoadGate, Error> {
+        // SAFETY: valid handle and NUL-terminated name.
+        let client = unsafe { (self.api().create_client)(self.inner.handle, c"nitrate-gate".as_ptr()) };
+        if client.is_null() {
+            return Err(Error { code: -1, message: "mpv_create_client failed".to_owned() });
+        }
+        let gate = LoadGate { inner: self.inner.clone(), client };
+        // SAFETY: valid client handle and hook name.
+        check(&self.inner.lib, unsafe { (self.api().hook_add)(client, 0, c"on_preloaded".as_ptr(), 0) })?;
+        Ok(gate)
     }
 
     /// Runs a command without waiting for it (`mpv_command_async`).

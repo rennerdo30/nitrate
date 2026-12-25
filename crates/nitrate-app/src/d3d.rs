@@ -1,13 +1,10 @@
 //! The Windows video path: a D3D11 device and a flip-model swap chain on the
 //! window, mpv rendering each frame into the back buffer through its D3D11
-//! render API, and the UI layers composited on top. All of it runs on one
-//! render thread; the UI thread only sends requests (ADR 0001).
+//! render API, and the UI layers composited on top (ADR 0001).
 
-use nitrate_mpv::{Mpv, RenderContext};
+use crate::video::{Snapshot, Started, Startup};
+use nitrate_mpv::RenderContext;
 use nitrate_ui::Layer;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::thread::JoinHandle;
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
@@ -15,106 +12,40 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR, s};
+use winit::event_loop::ActiveEventLoop;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{Window, WindowAttributes};
 
-type SnapshotReply = mpsc::Sender<Result<(), String>>;
-
-#[derive(Default)]
-struct Requests {
-    mpv_update: bool,
-    size: Option<(u32, u32)>,
-    layers: Option<Arc<Vec<Layer>>>,
-    redraw: bool,
-    snapshot: Option<(std::path::PathBuf, SnapshotReply)>,
-    quit: bool,
+/// The window the render thread draws into.
+pub struct WindowTarget {
+    hwnd: isize,
+    size: (u32, u32),
 }
 
-struct Shared {
-    requests: Mutex<Requests>,
-    wake: Condvar,
-}
+/// The UI thread's side: creates the window.
+pub struct Surface;
 
-impl Shared {
-    fn update(&self, f: impl FnOnce(&mut Requests)) {
-        let mut r = self.requests.lock().unwrap_or_else(|p| p.into_inner());
-        f(&mut r);
-        self.wake.notify_one();
+impl Surface {
+    pub fn new() -> Result<(Self, ()), String> {
+        Ok((Self, ()))
     }
-}
 
-/// Counters for traces and smoke runs.
-#[derive(Default)]
-pub struct Stats {
-    pub presents: AtomicU64,
-    pub video_frames: AtomicU64,
-}
-
-/// What the render thread reports once it is up.
-pub struct Started {
-    pub adapter: String,
-    pub software: bool,
-}
-
-pub struct Presenter {
-    shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
-    pub stats: Arc<Stats>,
-}
-
-impl Presenter {
-    /// Starts the render thread for `hwnd` and waits until its device, swap
-    /// chain and mpv render context exist (or failed).
-    pub fn start(hwnd: isize, size: (u32, u32), mpv: Mpv) -> Result<(Self, Started), String> {
-        let shared = Arc::new(Shared { requests: Mutex::new(Requests::default()), wake: Condvar::new() });
-        let stats = Arc::new(Stats::default());
-        let (tx, rx) = mpsc::channel();
-        let thread = {
-            let shared = shared.clone();
-            let stats = stats.clone();
-            std::thread::Builder::new()
-                .name("nitrate-render".into())
-                .spawn(move || {
-                    let hwnd = HWND(hwnd as *mut _);
-                    match Renderer::new(hwnd, size, &mpv, shared.clone()) {
-                        Ok((renderer, started)) => {
-                            let _ = tx.send(Ok(started));
-                            renderer.run(&shared, &stats);
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                        }
-                    }
-                })
-                .map_err(|e| e.to_string())?
+    pub fn create_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        attrs: WindowAttributes,
+    ) -> Result<(Window, WindowTarget), String> {
+        let window = event_loop.create_window(attrs).map_err(|e| e.to_string())?;
+        let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+            _ => return Err("no Win32 window handle".into()),
         };
-        let started = rx.recv().map_err(|_| "the render thread stopped during start".to_owned())??;
-        shared.update(|r| r.redraw = true);
-        Ok((Self { shared, thread: Some(thread), stats }, started))
+        let size = window.inner_size();
+        Ok((window, WindowTarget { hwnd, size: (size.width, size.height) }))
     }
 
-    pub fn resize(&self, width: u32, height: u32) {
-        self.shared.update(|r| r.size = Some((width, height)));
-    }
-
-    pub fn set_layers(&self, layers: Arc<Vec<Layer>>) {
-        self.shared.update(|r| r.layers = Some(layers));
-    }
-
-    /// Draws one frame and writes it (video plus controls) to `path` as PNG.
-    /// Blocks until written; for `--snapshot` runs, not for normal use.
-    pub fn snapshot(&self, path: std::path::PathBuf) -> Result<(), String> {
-        let (tx, rx) = mpsc::channel();
-        self.shared.update(|r| r.snapshot = Some((path, tx)));
-        rx.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| "snapshot timed out".to_owned())?
-    }
-}
-
-impl Drop for Presenter {
-    fn drop(&mut self) {
-        self.shared.update(|r| r.quit = true);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
+    /// The render thread resizes the swap chain by itself.
+    pub fn resized(&self) {}
 }
 
 struct GpuLayer {
@@ -126,7 +57,7 @@ struct GpuLayer {
     view: ID3D11ShaderResourceView,
 }
 
-struct Renderer {
+pub struct Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
@@ -194,6 +125,11 @@ fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, String> {
     Ok(unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }.to_vec())
 }
 
+/// Compiles the overlay shaders: (vertex, pixel).
+fn compile_overlay() -> Result<(Vec<u8>, Vec<u8>), String> {
+    Ok((compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?))
+}
+
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool), String> {
     let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
     // Hardware with video support first (needed for d3d11va decoding), then
@@ -231,9 +167,24 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool), String> 
 }
 
 impl Renderer {
-    fn new(hwnd: HWND, size: (u32, u32), mpv: &Mpv, shared: Arc<Shared>) -> Result<(Self, Started), String> {
-        let (device, context, software) = create_device()?;
+    /// Brings up the device, mpv's render context and the swap chain, in the
+    /// order their inputs arrive. `None`: the app quit meanwhile.
+    pub fn start(_: (), startup: &Startup) -> Result<Option<(Self, Started)>, String> {
+        // Neither needs libmpv or a window, and neither needs the other.
+        let (device, shaders) = std::thread::scope(|scope| {
+            let shaders = scope.spawn(compile_overlay);
+            (create_device(), shaders.join().unwrap_or_else(|_| Err("shader compiler crashed".into())))
+        });
+        let ((device, context, software), (vs_code, ps_code)) = (device?, shaders?);
         let e = |e: windows::core::Error| e.to_string();
+
+        let Some((mpv, gate)) = startup.mpv() else { return Ok(None) };
+        // SAFETY: a valid device, created without the single-threaded flag.
+        let mut render = unsafe { RenderContext::new_d3d11(&mpv, device.as_raw()) }.map_err(|e| e.to_string())?;
+        render.set_update_callback(startup.on_mpv_update());
+        // mpv can create decoders and its video output now, window or not.
+        drop(gate);
+
         // SAFETY: COM calls on valid interfaces with valid descriptors.
         unsafe {
             let dxgi: IDXGIDevice = device.cast().map_err(e)?;
@@ -241,25 +192,6 @@ impl Renderer {
             let desc = adapter.GetDesc().map_err(e)?;
             let name = String::from_utf16_lossy(&desc.Description);
             let adapter_name = name.trim_end_matches('\0').to_owned();
-            let factory: IDXGIFactory2 = adapter.GetParent().map_err(e)?;
-            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: size.0.max(1),
-                Height: size.1.max(1),
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: 0,
-                Stereo: false.into(),
-            };
-            let swap_chain = factory.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None).map_err(e)?;
-            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-
-            let vs_code = compile(s!("vs"), s!("vs_4_0"))?;
-            let ps_code = compile(s!("ps"), s!("ps_4_0"))?;
             let mut vs = None;
             device.CreateVertexShader(&vs_code, None, Some(&mut vs)).map_err(e)?;
             let mut ps = None;
@@ -299,8 +231,24 @@ impl Renderer {
             let mut constants = None;
             device.CreateBuffer(&cbd, None, Some(&mut constants)).map_err(e)?;
 
-            let mut render = RenderContext::new_d3d11(mpv, device.as_raw()).map_err(|e| e.to_string())?;
-            render.set_update_callback(move || shared.update(|r| r.mpv_update = true));
+            let Some(WindowTarget { hwnd, size }) = startup.window() else { return Ok(None) };
+            let hwnd = HWND(hwnd as *mut _);
+            let factory: IDXGIFactory2 = adapter.GetParent().map_err(e)?;
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: size.0.max(1),
+                Height: size.1.max(1),
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: 0,
+                Stereo: false.into(),
+            };
+            let swap_chain = factory.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None).map_err(e)?;
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
             let renderer = Self {
                 device,
@@ -316,62 +264,22 @@ impl Renderer {
                 layers: Vec::new(),
                 render,
             };
-            Ok((renderer, Started { adapter: adapter_name, software }))
+            Ok(Some((renderer, Started { adapter: adapter_name, software })))
         }
     }
 
-    fn run(mut self, shared: &Shared, stats: &Stats) {
-        loop {
-            let req = {
-                let mut r = shared.requests.lock().unwrap_or_else(|p| p.into_inner());
-                while !(r.mpv_update
-                    || r.size.is_some()
-                    || r.layers.is_some()
-                    || r.redraw
-                    || r.snapshot.is_some()
-                    || r.quit)
-                {
-                    r = shared.wake.wait(r).unwrap_or_else(|p| p.into_inner());
-                }
-                std::mem::take(&mut *r)
-            };
-            if req.quit {
-                return;
-            }
-            let mut draw = req.redraw;
-            if let Some(size) = req.size
-                && size != self.size
-            {
-                self.resize(size);
-                draw = true;
-            }
-            if let Some(layers) = req.layers {
-                self.upload(&layers);
-                draw = true;
-            }
-            if req.mpv_update && RenderContext::frame_ready(self.render.update()) {
-                stats.video_frames.fetch_add(1, Ordering::Relaxed);
-                draw = true;
-            }
-            if req.snapshot.is_some() {
-                draw = true;
-            }
-            if draw && self.size.0 > 0 && self.size.1 > 0 {
-                if let Err(e) = self.frame(req.snapshot) {
-                    eprintln!("nitrate: render failed: {e}");
-                    return;
-                }
-                stats.presents.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    pub fn size(&self) -> (u32, u32) {
+        self.size
     }
 
-    fn resize(&mut self, size: (u32, u32)) {
+    /// Whether mpv has a new frame to draw.
+    pub fn video_frame_ready(&mut self) -> bool {
+        RenderContext::frame_ready(self.render.update())
+    }
+
+    pub fn resize(&mut self, size: (u32, u32)) {
         self.target = None;
         self.size = size;
-        if size.0 == 0 || size.1 == 0 {
-            return; // minimised: keep the buffers, draw nothing
-        }
         // SAFETY: no outstanding references to the buffers (target dropped).
         let r =
             unsafe { self.swap_chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)) };
@@ -380,7 +288,7 @@ impl Renderer {
         }
     }
 
-    fn upload(&mut self, layers: &[Layer]) {
+    pub fn upload(&mut self, layers: &[Layer]) {
         let old = std::mem::take(&mut self.layers);
         let mut reuse = old.into_iter();
         for l in layers {
@@ -440,12 +348,12 @@ impl Renderer {
         }
     }
 
-    /// Copies the back buffer to a CPU-readable texture and writes a PNG.
-    fn write_snapshot(&self, tex: &ID3D11Texture2D, path: &std::path::Path) -> Result<(), String> {
+    /// Reads the back buffer as RGBA through a CPU-readable copy.
+    fn read_back(&self, tex: &ID3D11Texture2D) -> Result<(u32, u32, Vec<u8>), String> {
         let e = |e: windows::core::Error| e.to_string();
         // SAFETY: a staging copy of a texture on this device, mapped for read
         // and unmapped before returning.
-        let (w, h, pixels) = unsafe {
+        unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
             desc.Usage = D3D11_USAGE_STAGING;
@@ -469,17 +377,12 @@ impl Renderer {
                 }
             }
             self.context.Unmap(&staging, 0);
-            (desc.Width, desc.Height, pixels)
-        };
-        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-        writer.write_image_data(&pixels).map_err(|e| e.to_string())
+            Ok((desc.Width, desc.Height, pixels))
+        }
     }
 
-    fn frame(&mut self, snapshot: Option<(std::path::PathBuf, SnapshotReply)>) -> Result<(), String> {
+    /// Draws the current video frame and the layers, and presents them.
+    pub fn frame(&mut self, snapshot: Option<Snapshot>) -> Result<(), String> {
         let e = |e: windows::core::Error| e.to_string();
         // SAFETY: COM calls on interfaces owned by this thread.
         unsafe {
@@ -526,8 +429,8 @@ impl Renderer {
                 ctx.Draw(4, 0);
             }
             ctx.PSSetShaderResources(0, Some(&[None]));
-            if let Some((path, reply)) = snapshot {
-                let _ = reply.send(self.write_snapshot(&tex, &path));
+            if let Some(snapshot) = snapshot {
+                snapshot.finish(self.read_back(&tex));
             }
             self.swap_chain.Present(1, DXGI_PRESENT(0)).ok().map_err(e)?;
             self.render.report_swap();

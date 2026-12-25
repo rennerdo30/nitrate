@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Playback on macOS and Linux:** both now play video, with hardware decoding and the same controls as Windows, through mpv's OpenGL render API. They need an installed libmpv (`brew install mpv`, or the distribution's package). On macOS, files opened from Finder work, and Cmd works in place of Ctrl.
+- **Faster start:** the file is opened as soon as the player core is up, while the window, the graphics device and the fonts still load; before, each waited for the one before it. Compiled video shaders are kept between runs (at most 256 files). While a file opens, the window no longer flashes "Drop a video here".
+- libmpv builds without scripting support work.
+- `--smoke` measures `first_frame_ms` from the start of the program to the first presented video frame, and prints each startup step.
+
 ## 0.1.0-beta.3
 
 - **The display stays awake during video playback (#7):** while a video is playing, Nitrate asks the system to keep the screen on, so it does not dim, start the screensaver, or turn off. Pausing, reaching the end, playing audio only (including cover art or still images), or quitting releases that request. Windows, macOS and Linux each use the platform's own inhibit on a background worker thread.
