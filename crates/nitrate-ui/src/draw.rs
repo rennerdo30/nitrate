@@ -338,6 +338,9 @@ fn centre(v: &View, fonts: &Fonts) -> Option<Layer> {
     let l = &v.layout;
     let s = l.scale;
     let (ww, wh) = (l.width as f32, l.height as f32);
+    if v.opening && v.message.is_none() {
+        return None;
+    }
     if !v.has_file {
         let w = (460.0 * s).min(ww);
         let h = (300.0 * s).min(wh);
@@ -349,7 +352,8 @@ fn centre(v: &View, fonts: &Fonts) -> Option<Layer> {
         let px1 = 22.0 * s;
         let x1 = (w - fonts.measure(line1, px1, Weight::Semibold)) / 2.0;
         fonts.draw(p.data_mut(), width, line1, x1, 20.0 * s + size + 52.0 * s, px1, Weight::Semibold, WHITE, 0.95);
-        let line2 = "or press Ctrl+O to open a file";
+        let line2 =
+            if cfg!(target_os = "macos") { "or press Cmd+O to open a file" } else { "or press Ctrl+O to open a file" };
         let px2 = 14.0 * s;
         let x2 = (w - fonts.measure(line2, px2, Weight::Regular)) / 2.0;
         fonts.draw(p.data_mut(), width, line2, x2, 20.0 * s + size + 82.0 * s, px2, Weight::Regular, WHITE, 0.6);
