@@ -356,12 +356,24 @@ fn start_core(options: &Options, shader_cache: Option<&str>) -> Result<Mpv, Stri
             r => r.map_err(|e| format!("mpv option {k}={v}: {e}"))?,
         }
     }
+    // The render API loads every hardware decoding interop unless one is named.
+    // Only this one is used here, and a Direct3D 9 one takes longer to load
+    // than all the rest of the render context.
+    #[cfg(windows)]
+    if let Err(e) = mpv.set_option("gpu-hwdec-interop", "d3d11va") {
+        eprintln!("nitrate: loading every hwdec interop: {e}");
+    }
     // Without a config folder mpv has no shader cache and compiles its shaders
     // again on every launch, which delays the first frame.
-    if let Some(dir) = shader_cache
-        && let Err(e) = mpv.set_option("gpu-shader-cache-dir", dir)
-    {
-        eprintln!("nitrate: no shader cache: {e}");
+    if let Some(dir) = shader_cache {
+        // mpv does not create missing parent folders on Windows, and then
+        // drops the shaders without a word.
+        let set = std::fs::create_dir_all(dir)
+            .map_err(|e| format!("{dir}: {e}"))
+            .and_then(|()| mpv.set_option("gpu-shader-cache-dir", dir).map_err(|e| e.to_string()));
+        if let Err(e) = set {
+            eprintln!("nitrate: no shader cache: {e}");
+        }
     }
     if options.mute {
         mpv.set_option("mute", "yes").map_err(|e| e.to_string())?;

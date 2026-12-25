@@ -33,7 +33,18 @@ Nitrate draws its controls on top of mpv's video in one window, must be at least
 
 `vo=libmpv` fails without a render context, so the file used to be opened last. Now everything starts at once, and a hook (`on_preloaded`) holds mpv after it has opened the file and before it creates decoders and the video output, until the render context exists.
 
-First video frame on the machine above, median of 9 runs from the start of `main`: 1080p H.264 138 ms (MP4) and 148 ms (MKV), 4K HEVC 140 ms. Windows has not been measured since the change.
+First video frame on the machine above, median of 9 runs from the start of `main`: 1080p H.264 138 ms (MP4) and 148 ms (MKV), 4K HEVC 140 ms.
+
+**Windows** (Ryzen 9 9950X3D2, Radeon RX 9070 XT driver 32.0.32031.5009, Windows 11 26300, local session, offscreen, muted, other work running on the PC). Process creation to the return of the first video present, median (range), builds interleaved:
+
+| | 1080p30 H.264, 9 runs | 4K60 HEVC 10-bit, 9 runs | H.264, empty shader cache, 7 runs |
+|---|---|---|---|
+| 0.1.0-beta.3 | 428 ms (392-560) | 458 ms (423-1218) | 384 ms (353-502) |
+| Everything starts at once | 339 ms (307-381) | 364 ms (346-1684) | 304 ms (294-407) |
+| and the two fixes below | 147 ms (127-197) | 152 ms (136-218, 8 runs) | 244 ms (233-358) |
+
+- mpv's render API loads every hardware decoding interop unless `gpu-hwdec-interop` names one. The Direct3D 9 one took 67 ms and is never used here, so Windows names `d3d11va`.
+- mpv does not create missing parent folders of `gpu-shader-cache-dir` on Windows and drops the shaders silently. Nitrate creates the folder. Without cached shaders the shader compiler starts up on every launch, about 90 ms before the first present.
 
 ## Open
 
