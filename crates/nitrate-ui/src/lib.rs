@@ -47,6 +47,39 @@ pub struct State {
     pub opening: bool,
     /// Whether playback positions are saved and resumed per file.
     pub resume_playback: bool,
+    /// Set when the window has no system title bar and Nitrate draws it.
+    pub window_buttons: Option<WindowButtons>,
+}
+
+/// The minimise, maximise and close buttons, as they look right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowButtons {
+    pub maximized: bool,
+    /// The window is in the background: the icons are dimmed.
+    pub inactive: bool,
+    pub hover: Option<WindowButton>,
+    /// The hovered button is held down.
+    pub pressed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+impl WindowButton {
+    /// From left to right.
+    pub const ALL: [WindowButton; 3] = [WindowButton::Minimize, WindowButton::Maximize, WindowButton::Close];
+}
+
+/// What the pointer is over in the title bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleBarHit {
+    Button(WindowButton),
+    /// Empty space that moves the window.
+    Drag,
 }
 
 impl Default for State {
@@ -69,6 +102,7 @@ impl Default for State {
             settings_open: false,
             opening: false,
             resume_playback: true,
+            window_buttons: None,
         }
     }
 }
@@ -129,7 +163,15 @@ pub struct Layout {
     pub fullscreen: Rect,
     pub settings_panel: Rect,
     pub resume_toggle: Rect,
+    /// The strip that stands in for the system title bar.
+    pub title_bar: Rect,
+    /// Its buttons at the right edge, in the order of [`WindowButton::ALL`].
+    pub window_buttons: Rect,
 }
+
+/// Windows 11 sizes, in logical pixels.
+const TITLE_BAR_H: f32 = 32.0;
+const WINDOW_BUTTON_W: f32 = 46.0;
 
 impl Layout {
     pub fn new(width: u32, height: u32, scale: f32) -> Self {
@@ -176,7 +218,25 @@ impl Layout {
             fullscreen,
             settings_panel,
             resume_toggle,
+            title_bar: Rect { x: 0.0, y: 0.0, w, h: (TITLE_BAR_H * s).round().min(h) },
+            window_buttons: {
+                let buttons_w = ((WINDOW_BUTTON_W * s).round() * WindowButton::ALL.len() as f32).min(w);
+                Rect { x: w - buttons_w, y: 0.0, w: buttons_w, h: (TITLE_BAR_H * s).round().min(h) }
+            },
         }
+    }
+
+    /// What the pointer at (x, y) is over in the title bar, if anything.
+    pub fn hit_title_bar(&self, x: f32, y: f32) -> Option<TitleBarHit> {
+        if !self.title_bar.contains(x, y) {
+            return None;
+        }
+        let buttons = self.window_buttons;
+        if !buttons.contains(x, y) {
+            return Some(TitleBarHit::Drag);
+        }
+        let i = ((x - buttons.x) / buttons.w * WindowButton::ALL.len() as f32) as usize;
+        Some(TitleBarHit::Button(WindowButton::ALL[i.min(WindowButton::ALL.len() - 1)]))
     }
 
     /// What the pointer at (x, y) would act on in the bottom bar.
@@ -253,6 +313,8 @@ pub struct View {
     pub notice: Option<String>,
     /// `Some(resume_playback)` while the settings popover is shown.
     pub settings_panel: Option<bool>,
+    /// Shown with the controls; fullscreen has no title bar.
+    pub window_buttons: Option<WindowButtons>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +382,7 @@ impl View {
             message: state.message.clone(),
             notice: state.notice.clone(),
             settings_panel: state.settings_open.then_some(state.resume_playback),
+            window_buttons: state.window_buttons.filter(|_| controls && !state.fullscreen),
         }
     }
 }
@@ -374,6 +437,55 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(l.hit(640.0, 300.0), None, "the video area is not a control");
+    }
+
+    #[test]
+    fn the_title_bar_has_three_buttons_and_moves_the_window_elsewhere() {
+        for (w, s) in [(480u32, 1.0f32), (1280, 1.0), (1920, 1.25), (3840, 2.0)] {
+            let l = Layout::new(w, w * 9 / 16, s);
+            let right = w as f32;
+            let button = l.window_buttons.w / 3.0;
+            let hit = |x: f32, y: f32| l.hit_title_bar(x, y);
+            assert_eq!(hit(right - 1.0, 0.0), Some(TitleBarHit::Button(WindowButton::Close)), "the corner closes");
+            assert_eq!(hit(right - 1.5 * button, 5.0), Some(TitleBarHit::Button(WindowButton::Maximize)));
+            assert_eq!(hit(right - 2.5 * button, 5.0), Some(TitleBarHit::Button(WindowButton::Minimize)));
+            assert_eq!(hit(l.window_buttons.x - 1.0, 5.0), Some(TitleBarHit::Drag));
+            assert_eq!(hit(right - 1.0, l.title_bar.h), None, "below the title bar");
+        }
+    }
+
+    #[test]
+    fn window_buttons_show_with_the_controls_but_not_in_fullscreen() {
+        let layout = Layout::new(800, 450, 1.0);
+        let base = State {
+            has_file: true,
+            duration: 60.0,
+            title: "clip".into(),
+            window_buttons: Some(WindowButtons::default()),
+            ..State::default()
+        };
+        let view = |s: &State| View::new(s, layout);
+        assert!(view(&base).window_buttons.is_some());
+        assert!(view(&State { controls_visible: false, ..base.clone() }).window_buttons.is_none());
+        assert!(view(&State { fullscreen: true, ..base.clone() }).window_buttons.is_none());
+
+        let without = paint(&view(&State { window_buttons: None, ..base.clone() }), &Fonts::none());
+        let with = paint(&view(&base), &Fonts::none());
+        assert_eq!(with.len(), without.len() + 1);
+        let buttons = with.last().expect("the buttons are drawn last");
+        assert_eq!((buttons.x as u32 + buttons.width, buttons.y), (800, 0), "flush with the top right corner");
+    }
+
+    #[test]
+    fn the_update_notice_stays_clear_of_the_window_buttons() {
+        let layout = Layout::new(800, 450, 1.0);
+        let state = State {
+            notice: Some("Nitrate 0.2.0 is available".into()),
+            window_buttons: Some(WindowButtons::default()),
+            ..State::default()
+        };
+        let layers = paint(&View::new(&state, layout), &Fonts::none());
+        assert!(layers[0].y as f32 >= layout.title_bar.h, "below the title bar: {}", layers[0].y);
     }
 
     #[test]
