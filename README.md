@@ -16,7 +16,7 @@ Built in Rust on libmpv. Fast locally, and fast over remote desktop.</p>
 
 ![Nitrate playing a film, with the timeline, the hover time, play, time, volume and fullscreen controls](docs/images/playing.webp)
 
-> **Status: beta.** Nitrate plays files on Windows 10 and 11 and, new and less tested, on macOS and Linux, with hardware decoding, its own controls, file types and updates. Playlists, track menus and settings are still to come.
+> **Status: 1.0.** Nitrate plays files on Windows 10 and 11 and, newer and less tested, on macOS and Linux, with hardware decoding, its own controls, file types and updates. Playlists, track menus and settings are still to come.
 
 ## Install
 
