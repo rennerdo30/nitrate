@@ -34,6 +34,9 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 const HIDE_AFTER: Duration = Duration::from_millis(2500);
+/// How long the answer to a check for updates stays.
+#[cfg(any(windows, target_os = "macos"))]
+const NOTICE_TIME: Duration = Duration::from_secs(6);
 const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 /// `open_seq` of the file on the command line.
 const FIRST_SEQ: u64 = 1;
@@ -278,6 +281,13 @@ struct App {
     outbox: Outbox,
     #[cfg(any(windows, target_os = "macos"))]
     update: Option<nitrate_update::Candidate>,
+    #[cfg(any(windows, target_os = "macos"))]
+    update_work: UpdateWork,
+    /// When the notice goes away by itself; it stays if not set.
+    notice_until: Option<Instant>,
+    /// The maximised window's state from before fullscreen.
+    #[cfg(windows)]
+    before_fullscreen: Option<titlebar::Placement>,
     store: Option<StoreWorker>,
     saved_settings: Settings,
     no_resume_override: bool,
@@ -292,6 +302,18 @@ struct App {
     display_awake: bool,
     /// The pointer is in the title bar, where winit does not see it (Windows).
     over_title_bar: bool,
+}
+
+/// What the update worker is doing. One job at a time.
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateWork {
+    Idle,
+    /// `asked`: the user wants to hear the result, also when there is none.
+    Checking {
+        asked: bool,
+    },
+    Installing,
 }
 
 impl Drop for App {
@@ -588,6 +610,11 @@ impl Boot {
             outbox: self.outbox,
             #[cfg(any(windows, target_os = "macos"))]
             update: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            update_work: UpdateWork::Idle,
+            notice_until: None,
+            #[cfg(windows)]
+            before_fullscreen: None,
             store: self.store,
             saved_settings: Settings::default(),
             open_seq: if has_first { FIRST_SEQ } else { 0 },
@@ -929,12 +956,81 @@ impl App {
         }
     }
 
-    /// Ctrl+Shift+U: downloads and verifies the update on a worker, then
-    /// starts the setup and closes. Only ever on this explicit request.
+    /// Shows a notice with the controls, for a while or until the next one.
     #[cfg(any(windows, target_os = "macos"))]
-    fn install_update(&mut self) {
-        let Some(c) = self.update.clone() else { return };
-        self.state.notice = Some(format!("Downloading Nitrate {}…", c.version));
+    fn notify(&mut self, text: String, stays: bool) {
+        self.state.notice = Some(text);
+        self.notice_until = (!stays).then(|| Instant::now() + NOTICE_TIME);
+    }
+
+    /// Ctrl+Shift+U: installs the update that was found, or looks for one.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn update_requested(&mut self) {
+        match self.update_work {
+            UpdateWork::Installing => {}
+            UpdateWork::Checking { .. } => {
+                self.update_work = UpdateWork::Checking { asked: true };
+                self.notify("Checking for updates…".into(), true);
+            }
+            UpdateWork::Idle => match self.update.clone() {
+                Some(c) => self.install_update(c),
+                None => self.check_for_updates(true),
+            },
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn check_for_updates(&mut self, asked: bool) {
+        self.update_work = UpdateWork::Checking { asked };
+        if asked {
+            self.notify("Checking for updates…".into(), true);
+        }
+        let policy = update::Policy {
+            enabled: std::env::var_os("NITRATE_NO_UPDATE").is_none(),
+            channel: std::env::var("NITRATE_UPDATE_CHANNEL").ok(),
+            force: asked,
+        };
+        let outbox = self.outbox.clone();
+        update::spawn_check(policy, move |r| {
+            outbox.send(UserEvent::UpdateChecked(r));
+        });
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn update_checked(&mut self, result: Result<update::Outcome, String>) {
+        let asked = self.update_work == UpdateWork::Checking { asked: true };
+        self.update_work = UpdateWork::Idle;
+        if asked {
+            self.activity(); // the answer shows with the controls
+        }
+        match result {
+            Ok(update::Outcome::Found(c)) => {
+                self.notify(update::notice(&c.version), true);
+                self.update = Some(c);
+            }
+            // Asked while the check at the start found that none was due.
+            Ok(update::Outcome::Skipped) if asked => self.check_for_updates(true),
+            Ok(update::Outcome::Skipped) => {}
+            Ok(update::Outcome::UpToDate) if asked => {
+                self.notify(format!("Nitrate {} is up to date", env!("CARGO_PKG_VERSION")), false);
+            }
+            Ok(update::Outcome::UpToDate) => {}
+            Ok(update::Outcome::Off(why)) => self.notify(why, false),
+            Err(e) => {
+                eprintln!("nitrate: update check failed: {e}");
+                if asked {
+                    self.notify("Could not check for updates. Try again later.".into(), false);
+                }
+            }
+        }
+    }
+
+    /// Downloads and verifies the update on a worker, then starts the setup
+    /// and closes. Only ever on an explicit request.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn install_update(&mut self, c: nitrate_update::Candidate) {
+        self.update_work = UpdateWork::Installing;
+        self.notify(format!("Downloading Nitrate {}…", c.version), true);
         let outbox = self.outbox.clone();
         update::spawn_install(c, move |r| {
             outbox.send(UserEvent::UpdateStarted(r));
@@ -944,7 +1040,15 @@ impl App {
     fn toggle_fullscreen(&mut self) {
         if let Some(w) = &self.window {
             let full = w.fullscreen().is_some();
+            #[cfg(windows)]
+            if !full {
+                self.before_fullscreen = titlebar::maximized_placement(w);
+            }
             w.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
+            #[cfg(windows)]
+            if full && let Some(placement) = self.before_fullscreen.take() {
+                titlebar::restore_placement(w, &placement);
+            }
             self.state.fullscreen = !full;
         }
     }
@@ -1167,15 +1271,7 @@ impl App {
         self.marks.set(|m| &mut m.window);
         #[cfg(any(windows, target_os = "macos"))]
         if self.smoke_until.is_none() {
-            let outbox = self.outbox.clone();
-            let policy = update::Policy {
-                enabled: std::env::var_os("NITRATE_NO_UPDATE").is_none(),
-                channel: std::env::var("NITRATE_UPDATE_CHANNEL").ok(),
-                force: false,
-            };
-            update::spawn_check(policy, move |r| {
-                outbox.send(UserEvent::UpdateChecked(r));
-            });
+            self.check_for_updates(false);
         }
         self.refresh();
     }
@@ -1222,15 +1318,7 @@ impl App {
                 }
             }
             #[cfg(any(windows, target_os = "macos"))]
-            UserEvent::UpdateChecked(result) => match result {
-                Ok(update::Outcome::Found(c)) => {
-                    self.state.notice = Some(update::notice(&c.version));
-                    self.update = Some(c);
-                }
-                Ok(update::Outcome::Off(why)) => self.state.notice = Some(why),
-                Ok(_) => {}
-                Err(e) => eprintln!("nitrate: update check failed: {e}"),
-            },
+            UserEvent::UpdateChecked(result) => self.update_checked(result),
             #[cfg(any(windows, target_os = "macos"))]
             UserEvent::UpdateStarted(result) => match result {
                 // The setup waits for Nitrate to close, installs and starts it again.
@@ -1238,7 +1326,10 @@ impl App {
                     self.shutdown_store();
                     event_loop.exit();
                 }
-                Err(e) => self.state.notice = Some(e),
+                Err(e) => {
+                    self.update_work = UpdateWork::Idle;
+                    self.notify(e, true);
+                }
             },
         }
     }
@@ -1383,7 +1474,8 @@ impl App {
                         ("o", true) => self.open_dialog(),
                         (",", true) => self.state.settings_open = !self.state.settings_open,
                         #[cfg(any(windows, target_os = "macos"))]
-                        ("u", true) if shift => self.install_update(),
+                        // A held key must not go on from looking to installing.
+                        ("u", true) if shift && !event.repeat => self.update_requested(),
                         ("f", false) => self.toggle_fullscreen(),
                         ("m", false) => self.command(&["cycle", "mute"]),
                         ("k", false) => self.command(&["cycle", "pause"]),
@@ -1411,12 +1503,19 @@ impl App {
             self.finish_smoke(event_loop);
             return;
         }
+        if self.notice_until.is_some_and(|t| Instant::now() >= t) {
+            self.notice_until = None;
+            self.state.notice = None;
+        }
         self.refresh();
         // Sleep until the next thing we asked for; otherwise wait for events.
         let mut next: Option<Instant> = self.smoke_until;
         let mut consider = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
         if let Some(t) = self.pending_click {
             consider(t + DOUBLE_CLICK);
+        }
+        if let Some(t) = self.notice_until {
+            consider(t);
         }
         if self.state.controls_visible && self.state.has_file && !self.state.paused && !self.state.settings_open {
             consider(self.last_activity + HIDE_AFTER);
