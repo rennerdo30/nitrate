@@ -41,8 +41,9 @@ Nitrate is also packaged for `cargo install nitrate-player` (the program is stil
 
 ## Updates in the app
 
-- An installed release build (`%LOCALAPPDATA%\Programs\nitrate` on Windows; `/Applications/Nitrate.app` or `~/Applications/Nitrate.app` on macOS) checks GitHub releases once after start, at most once a day, on a worker thread. Development builds, `--smoke`/`--snapshot` runs and `NITRATE_NO_UPDATE` never check.
-- A found update shows a notice in the top right. **Ctrl+Shift+U** (Windows) / **Cmd+Shift+U** (macOS) installs it:
+- An installed release build (`%LOCALAPPDATA%\Programs\nitrate` on Windows; `/Applications/Nitrate.app` or `~/Applications/Nitrate.app` on macOS) checks GitHub releases after start on a worker thread, if the last check found nothing new and is over 4 hours old, or failed over 15 minutes ago. While an update is waiting, every start checks, so its notice comes back until it is installed. A player that stays open does not check again by itself. Portable release copies check too, but only point to the release page. Development builds, `--smoke`/`--snapshot` runs and `NITRATE_NO_UPDATE` never check.
+- **Ctrl+Shift+U** (Windows) / **Cmd+Shift+U** (macOS) checks right away when no update is showing.
+- A found update shows a notice in the top right. The same keys then install it:
   - Windows: Nitrate downloads `nitrate-<version>-setup.exe` and `SHA256SUMS.txt` into a fresh temporary folder, checks the SHA-256, starts the setup with `/S /UPDATE` and closes; the setup waits for it, installs and starts Nitrate again.
   - macOS: Nitrate downloads `nitrate-<version>-macos-<arch>.zip` (with `-macos-universal.zip` fallback) and `SHA256SUMS.txt`, checks the SHA-256, unpacks with `ditto`, verifies `CFBundleIdentifier` and `codesign --verify --strict --deep`, spawns a detached helper that waits for exit, atomically swaps `Nitrate.app` (with rollback on error) and relaunches via `open`.
 - **Channels:** a prerelease build follows beta (newest published release, prerelease or stable), a stable build follows stable; `NITRATE_UPDATE_CHANNEL=stable|beta` overrides.

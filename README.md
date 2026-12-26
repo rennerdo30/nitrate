@@ -49,7 +49,7 @@ Open a file from Explorer, drop it on the window, press **Ctrl+O**, or start `ni
 | `.` and `,` | Step one frame |
 | Ctrl+O | Open a file |
 | Ctrl+`,` | Settings (toggle resume playback) |
-| Ctrl+Shift+U | Install an available update |
+| Ctrl+Shift+U | Check for an update, or install the one that was found |
 
 **Command line:** `nitrate [--mute] [--pause] [--start SECS] [--no-resume] [FILE]`; `nitrate --help` lists every option. `NITRATE_NO_UPDATE=1` turns update checks off, `NITRATE_UPDATE_CHANNEL=stable|beta` picks the channel.
 

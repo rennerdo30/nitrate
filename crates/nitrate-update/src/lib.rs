@@ -26,7 +26,10 @@ pub const BUNDLE_ID: &str = "dev.renner.nitrate";
 pub const SUMS: &str = "SHA256SUMS.txt";
 pub const MAX_METADATA: usize = 8 * 1024 * 1024;
 pub const MAX_SETUP: usize = 200 * 1024 * 1024;
-const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long "nothing new" counts before the next check.
+const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+/// How long a failed check waits: no retry storm on a flaky network.
+const RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// Repository and packaging parameters so any project can reuse this updater
 /// without hardcoding Nitrate constants.
@@ -42,7 +45,7 @@ pub struct Config {
     pub asset_prefix: String,
     /// Main executable file name without `.exe` (e.g. `"nitrate"`).
     pub executable: String,
-    /// Per-user data folder name for the daily check stamp (e.g. `"nitrate"`).
+    /// Per-user data folder name for the update check stamp (e.g. `"nitrate"`).
     pub data_dir_name: String,
     /// macOS `.app` bundle directory name (e.g. `"Nitrate.app"`).
     pub bundle_name: String,
@@ -552,7 +555,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Whether a daily check is due, from the timestamp file of the last one.
+/// Whether a check is due, from the timestamp file of the last one.
 pub fn due(stamp: &Path, now: SystemTime) -> bool {
     let last = std::fs::read_to_string(stamp).ok().and_then(|s| s.trim().parse::<u64>().ok());
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -565,6 +568,21 @@ pub fn write_stamp(stamp: &Path, now: SystemTime) -> Result<(), Error> {
     }
     let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     std::fs::write(stamp, secs.to_string()).map_err(|e| err(e.to_string()))
+}
+
+/// Records a finished check, which decides when the next one is due. A found
+/// update leaves no stamp: every start looks again, so its notice comes back
+/// until it is installed.
+pub fn record_check(stamp: &Path, result: &Result<Option<Candidate>, Error>, now: SystemTime) -> Result<(), Error> {
+    match result {
+        Ok(Some(_)) => match std::fs::remove_file(stamp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(err(e.to_string())),
+            _ => Ok(()),
+        },
+        Ok(None) => write_stamp(stamp, now),
+        // Dated back, so that only the retry time is left of the interval.
+        Err(_) => write_stamp(stamp, now - (CHECK_INTERVAL - RETRY_INTERVAL)),
+    }
 }
 
 /// Asks GitHub for the release list and picks a candidate.
@@ -1295,15 +1313,31 @@ mod tests {
     }
 
     #[test]
-    fn daily_stamp() {
+    fn stamp_decides_when_a_check_is_due() {
         let dir = std::env::temp_dir().join(format!("nitrate-update-test-{}", std::process::id()));
         let stamp = dir.join("update-check");
         let t0 = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         assert!(due(&stamp, t0));
         write_stamp(&stamp, t0).unwrap();
-        assert!(!due(&stamp, t0 + Duration::from_secs(3600)));
-        assert!(due(&stamp, t0 + Duration::from_secs(25 * 3600)));
+        assert!(!due(&stamp, t0 + Duration::from_secs(3 * 3600)));
+        assert!(due(&stamp, t0 + CHECK_INTERVAL));
         assert!(due(&stamp, t0 - Duration::from_secs(10)), "a stamp from the future does not block checks");
+
+        record_check(&stamp, &Err(err("offline")), t0).unwrap();
+        assert!(!due(&stamp, t0 + Duration::from_secs(60)), "no retry storm");
+        assert!(due(&stamp, t0 + RETRY_INTERVAL), "a failed check does not cost the whole interval");
+        record_check(&stamp, &Ok(None), t0).unwrap();
+        assert!(!due(&stamp, t0 + RETRY_INTERVAL));
+        let found = Candidate {
+            version: v("9.0.0"),
+            asset_name: String::new(),
+            setup_url: String::new(),
+            sums_url: String::new(),
+        };
+        for _ in 0..2 {
+            record_check(&stamp, &Ok(Some(found.clone())), t0).unwrap();
+            assert!(due(&stamp, t0), "a waiting update is offered at every start");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

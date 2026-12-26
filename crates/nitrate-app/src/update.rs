@@ -1,5 +1,6 @@
-//! In-app updates. The check runs once after the first frame on a worker,
-//! at most once a day; installing downloads the platform update package,
+//! In-app updates. The check runs on a worker at the start, if the last one is
+//! some hours old or an update is waiting, and whenever the user asks for it;
+//! installing downloads the platform update package,
 //! verifies it against the release's SHA256SUMS.txt and starts the handoff
 //! process, then Nitrate closes so the updater can replace it and relaunch.
 //! Nothing here runs on the UI thread.
@@ -22,7 +23,7 @@ pub fn installed() -> bool {
 pub struct Policy {
     pub enabled: bool,
     pub channel: Option<String>,
-    /// Check for updates now: ignores the daily limit and says why when
+    /// Check for updates now: ignores the last check's time and says why when
     /// updates are off.
     pub force: bool,
 }
@@ -35,10 +36,10 @@ pub enum Outcome {
     Off(String),
 }
 
-/// Runs the daily check if it is due. Called on a worker.
+/// Runs the check if it is due. Called on a worker.
 fn check(policy: &Policy) -> Result<Outcome, String> {
     let off = if cfg!(debug_assertions) {
-        Some("This is a development build; updates are off. Installed release builds check daily.")
+        Some("This is a development build; updates are off. Release builds check by themselves.")
     } else if !policy.enabled || std::env::var_os("NITRATE_NO_UPDATE").is_some() {
         Some("Updates are off (NITRATE_NO_UPDATE is set).")
     } else {
@@ -54,10 +55,11 @@ fn check(policy: &Policy) -> Result<Outcome, String> {
         return Ok(Outcome::Skipped);
     }
     let channel = Channel::from_setting(policy.channel.as_deref(), &current);
-    let result = nitrate_update::check(&current, channel).map_err(|e| e.to_string());
-    // A failed check still waits a day: no retry storm on a flaky network.
-    let _ = nitrate_update::write_stamp(&stamp, SystemTime::now());
-    Ok(match result? {
+    let result = nitrate_update::check(&current, channel);
+    if let Err(e) = nitrate_update::record_check(&stamp, &result, SystemTime::now()) {
+        eprintln!("nitrate: could not record the update check: {e}");
+    }
+    Ok(match result.map_err(|e| e.to_string())? {
         Some(c) => Outcome::Found(c),
         None => Outcome::UpToDate,
     })
