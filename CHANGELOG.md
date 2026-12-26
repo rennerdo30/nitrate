@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1
+
+- **Updates show up sooner:** Nitrate looks for a new version at the start if the last look is over 4 hours old, instead of 24. A failed check is tried again after 15 minutes instead of a day. A found update shows its notice at every start until it is installed; before, closing Nitrate hid it for up to a day.
+- **Check for updates yourself:** Ctrl+Shift+U (Cmd+Shift+U on macOS) looks right away when no update is showing, and says so when there is none. When one is showing, the same keys install it, as before. Nothing installs by itself.
+- **Window size after fullscreen (Windows):** a maximised window that went to fullscreen and back now returns to its old size when restored, not to the size of the screen.
+- Updated `serde_json` to 1.0.157 (RUSTSEC-2026-0649; Nitrate does not use the affected feature).
+
 ## 1.0.0
 
 The first stable release. Windows 10 and 11 are the main platform; playback on macOS and Linux is newer and less tested.

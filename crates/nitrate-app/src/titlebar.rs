@@ -63,13 +63,42 @@ pub fn is_ours() -> bool {
 /// Creates the player window. It is shown after the system title bar is gone.
 pub fn create_window(event_loop: &ActiveEventLoop, attrs: WindowAttributes) -> Result<Window, String> {
     let window = event_loop.create_window(attrs.with_visible(false)).map_err(|e| e.to_string())?;
-    if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw())
-        && let Err(e) = remove_title_bar(HWND(h.hwnd.get() as *mut _))
+    if let Some(hwnd) = handle(&window)
+        && let Err(e) = remove_title_bar(hwnd)
     {
         eprintln!("nitrate: keeping the system title bar: {e}");
     }
     window.set_visible(true);
     Ok(window)
+}
+
+fn handle(window: &Window) -> Option<HWND> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+/// A maximised window's state with the size it goes back to.
+pub struct Placement(WINDOWPLACEMENT);
+
+/// Call before fullscreen: winit saves the state only after it has changed the
+/// window, so a maximised one would later be restored as large as the screen.
+pub fn maximized_placement(window: &Window) -> Option<Placement> {
+    let hwnd = handle(window).filter(|h| is_maximized(*h))?;
+    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    // SAFETY: a query with an owned, filled-in struct.
+    unsafe { GetWindowPlacement(hwnd, &mut p) }.ok()?;
+    Some(Placement(p))
+}
+
+/// Puts back what [`maximized_placement`] saved, after fullscreen ended.
+pub fn restore_placement(window: &Window, placement: &Placement) {
+    let Some(hwnd) = handle(window) else { return };
+    // SAFETY: our own window, and a struct the system filled in.
+    if let Err(e) = unsafe { SetWindowPlacement(hwnd, &placement.0) } {
+        eprintln!("nitrate: restoring the window size: {e}");
+    }
 }
 
 fn remove_title_bar(hwnd: HWND) -> windows::core::Result<()> {
